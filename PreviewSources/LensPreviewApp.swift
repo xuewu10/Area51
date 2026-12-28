@@ -316,7 +316,7 @@ struct LensPreviewScreen: View {
       PreviewLog.note("display connected", in: documents)
       status = "显示已连接，正在逐屏截图…"
       let shots: [(file: String, label: String, settle: Double, show: () -> Void)] = [
-        ("lens-screen-0-instruments", "仪表", 3.0, { glasses.showInstruments() }),
+        ("lens-screen-0-instruments", "仪表", 5.0, { glasses.showInstruments() }),
         ("lens-screen-1-data", "数据", 3.0, { glasses.showData() }),
         // The map screen builds an MKMapSnapshotter image; give it
         // longer to arrive (and to be drawn into the lens image).
@@ -340,6 +340,21 @@ struct LensPreviewScreen: View {
       try await Task.sleep(for: .seconds(3))
       if capture(file: "lens-screen-0-altcurve", documents: documents) {
         written.append("lens-screen-0-altcurve")
+      }
+
+      // Switch back to the default curve and capture the actual Mock
+      // display once more. The previous run's initial instrument capture
+      // was black even though the altitude-history mode worked later.
+      glasses.toggleLensCurve()
+      glasses.showInstruments()
+      try await Task.sleep(for: .seconds(4))
+      if capture(file: "lens-screen-0-instruments", documents: documents) {
+        if !written.contains("lens-screen-0-instruments") { written.append("lens-screen-0-instruments") }
+        PreviewLog.note("captured default lift curve after returning", in: documents)
+      }
+      let required = ["lens-screen-0-instruments","lens-screen-0-altcurve","lens-screen-1-data","lens-screen-2-map"]
+      guard required.allSatisfy({ written.contains($0) }) else {
+        throw PreviewError.timedOut("Missing or blank official lens frames: " + required.filter{ !written.contains($0) }.joined(separator:", "))
       }
 
       let marker = "done \(Date())\n" + written.joined(separator: "\n") + "\n"
@@ -366,7 +381,21 @@ struct LensPreviewScreen: View {
     let image = renderer.image { _ in
       view.drawHierarchy(in: CGRect(x:0,y:0,width:600,height:600), afterScreenUpdates: true)
     }
-    guard let data = image.pngData() else { return false }
+    // Reject a black/empty official surface instead of letting file size
+    // alone pass the release gate. Downsample the actual captured image.
+    guard let cg = image.cgImage else { return false }
+    var pixels = [UInt8](repeating:0,count:16*16*4)
+    let nonblank = pixels.withUnsafeMutableBytes { raw -> Bool in
+      guard let canvas = CGContext(data:raw.baseAddress,width:16,height:16,bitsPerComponent:8,bytesPerRow:64,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+      canvas.draw(cg,in:CGRect(x:0,y:0,width:16,height:16))
+      var count=0
+      for i in stride(from:0,to:raw.count,by:4) { if max(raw[i],max(raw[i+1],raw[i+2])) > 16 { count += 1 } }
+      return count > 6
+    }
+    guard nonblank, let data = image.pngData() else {
+      PreviewLog.note("Rejected blank official capture \(file)", in: documents)
+      return false
+    }
     do {
       try data.write(to: documents.appendingPathComponent("\(file).png"))
       return true

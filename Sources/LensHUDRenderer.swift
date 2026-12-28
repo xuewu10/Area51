@@ -155,7 +155,7 @@ enum LensHUDRenderer {
   static func data(_ s: GlassesSnapshot, lang: AppLanguage, battery: Int?, linked: Bool) -> UIImage {
     render { c in
       text(c,tx(lang,"飞行数据","FLIGHT DATA"),27,50,25,color:rgb(0x7DD3FC),bold:true)
-      let time=DateFormatter.localizedString(from:Date(),dateStyle:.none,timeStyle:.short)
+      let formatter=DateFormatter();formatter.dateFormat="HH:mm";let time=formatter.string(from:Date())
       let tiles:[(String,String,UIColor)]=[(tx(lang,"风速","WIND SPEED"),number(s.windSpeedKmh)+" km/h",blue),(tx(lang,"风向","WIND FROM"),compassName(s.windFromDeg,lang:lang),white),(tx(lang,"已飞距离","DISTANCE"),number(s.isFlying ? s.distanceKm:nil,"%.1f")+" km",purple),(tx(lang,"飞行时长","FLIGHT TIME"),clock(s.flightElapsed),mint),(tx(lang,"时钟","CLOCK"),time,yellow),(tx(lang,"空速","AIR SPEED"),number(airspeed(s))+" km/h",pink),(tx(lang,"GPS 精度","GPS ACCURACY"),s.gpsAccuracy.map{"±"+number($0)+" m"} ?? "—",rgb(0x7DD3FC)),("","",mint)]
       let tops:[UIColor]=[blue,purple,mint,yellow,pink,blue,purple,mint]
       for (i,t) in tiles.enumerated(){
@@ -165,7 +165,7 @@ enum LensHUDRenderer {
         if i==7 {status(c,battery:battery,linked:linked,x:x+18,y:y+24,scale:1.15);continue}
         text(c,t.0,x+16,y+34,21,color:white,maxWidth:230)
         if i==1 {compassDial(c,x+42,y+61,s.windFromDeg);text(c,t.1,x+80,y+75,39,color:white,bold:true,maxWidth:165)}
-        else if i==5 {text(c,t.1,x+16,y+75,36,color:t.2,bold:true,maxWidth:145);rect(CGRect(x:x+148,y:y+43,width:90,height:33),rgb(0x262718),yellow,9,1.5);text(c,tx(lang,"估算值","ESTIMATE"),x+193,y+66,20,color:yellow,align:.center,maxWidth:84)}
+        else if i==5 {text(c,t.1,x+16,y+75,36,color:t.2,bold:true,maxWidth:127);rect(CGRect(x:x+158,y:y+43,width:90,height:33),rgb(0x262718),yellow,9,1.5);text(c,tx(lang,"估算值","ESTIMATE"),x+203,y+66,20,color:yellow,align:.center,maxWidth:84)}
         else {text(c,t.1,x+16,y+75,36,color:t.2,bold:true,maxWidth:235)}
       }
       line(c,CGPoint(x:27,y:458),CGPoint(x:573,y:458),rgb(0x34404A),2)

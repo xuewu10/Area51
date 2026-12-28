@@ -653,6 +653,10 @@ final class GlassesModel {
     renderTask?.cancel()
     renderTask = Task { [weak self] in
       guard let self else { return }
+      // A newly started DAT surface can miss its first asynchronous image.
+      // Re-prime at two bounded times even when the instrument data is static.
+      var primes = 2
+      var nextPrime = Date().addingTimeInterval(1.5)
       while !Task.isCancelled {
         guard let snapshot = self.snapshotProvider?() else {
           try? await Task.sleep(for: .milliseconds(500))
@@ -664,7 +668,9 @@ final class GlassesModel {
         else { self.hudMap.refreshNear(snapshot.coordinate) }
         let key = self.screenKey(snapshot)
         let interval = snapshot.isFlying ? 1.0 / max(1, min(5, self.displayRateHz)) : 0.5
-        if key != self.lastRenderedScreenKey, await self.render(snapshot) {
+        let prime = primes > 0 && Date() >= nextPrime
+        if prime { primes -= 1; nextPrime = Date().addingTimeInterval(1.5) }
+        if (prime || key != self.lastRenderedScreenKey), await self.render(snapshot) {
           self.lastRenderedScreenKey = key
         }
         try? await Task.sleep(for: .seconds(interval))
@@ -677,12 +683,12 @@ final class GlassesModel {
     func q(_ x: Double?, _ scale: Double = 1) -> String {
       guard let x, x.isFinite else { return "-" }; return String(format:"%.0f",x*scale)
     }
-    let common = [language.rawValue, String(batteryLevel ?? -1), String(displayConnected), String(s.isFlying), String(s.barometerAvailable), q(s.gpsAccuracy), q(s.flightElapsed), q(s.climbRate,10), q(s.altitude), q(s.heightAboveTakeoff), q(s.groundSpeedKmh), q(s.glideRatio,10)]
+    let common = [language.rawValue, String(batteryLevel ?? -1), String(displayConnected), String(s.isFlying), String(s.barometerAvailable), q(s.gpsAccuracy), q(s.flightElapsed), q(s.climbRate,10), q(s.altitude), q(s.heightAboveTakeoff), q(s.groundSpeedKmh), q(s.glideRatio,10), q(s.gpsAltitude), q(s.gForce,10)]
     let extra: [String]
     if lensScreen == 2 {
       extra = [q(s.coordinate?.latitude,15000),q(s.coordinate?.longitude,15000),q(effectiveHeadingDeg(s),1.0/3),String(freshGlassesHeading != nil),q(s.courseDeg),String(hudMap.revision),String(s.track.count),q(s.track.last?.latitude,15000),q(s.track.last?.longitude,15000)]
     } else if lensScreen == 1 {
-      extra = [q(s.windSpeedKmh),q(s.windFromDeg),q(s.distanceKm,10),q(s.maxClimb,10),q(s.maxSink,10),q(s.courseDeg)]
+      extra = [q(s.windSpeedKmh),q(s.windFromDeg),q(s.distanceKm,10),q(s.maxClimb,10),q(s.maxSink,10),q(s.courseDeg),String(Int(Date().timeIntervalSince1970/60))]
     } else {
       let hist = lensShowsAltitudeCurve ? s.altitudeHistory : s.climbHistory
       extra = [String(lensShowsAltitudeCurve),String(hist.count),q(hist.last, lensShowsAltitudeCurve ? 1 : 10)]
