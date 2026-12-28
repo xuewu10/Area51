@@ -658,9 +658,10 @@ final class GlassesModel {
           try? await Task.sleep(for: .milliseconds(500))
           continue
         }
-        // Warm the nearby map while on the ground; in flight update the
-        // region when viewing the map. Region requests are throttled/cached.
-        if !snapshot.isFlying || self.lensScreen == 2 { self.hudMap.refreshNear(snapshot.coordinate) }
+        // Download only while on the ground. Once flight starts, cancel
+        // any outstanding request and render GPS/heading over cached vectors.
+        if snapshot.isFlying { self.hudMap.cancelNetwork() }
+        else { self.hudMap.refreshNear(snapshot.coordinate) }
         let key = self.screenKey(snapshot)
         let interval = snapshot.isFlying ? 1.0 / max(1, min(5, self.displayRateHz)) : 0.5
         if key != self.lastRenderedScreenKey, await self.render(snapshot) {

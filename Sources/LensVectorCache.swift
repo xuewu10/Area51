@@ -29,6 +29,7 @@ struct LensVectorTile: Codable {
 final class LensVectorCache {
   private var tiles: [LensVectorTile] = []
   private var fetching = false
+  private var requestTask: Task<Void, Never>?
   private var lastAttempt = Date.distantPast
   private var previewOnly = false
   private(set) var revision = 0
@@ -45,6 +46,7 @@ final class LensVectorCache {
     return tiles.first(where: { $0.covers(p) })
   }
   func seedForPreview(_ tile: LensVectorTile) { tiles = [tile]; previewOnly = true; revision += 1 }
+  func cancelNetwork() { requestTask?.cancel() }
   func refreshNear(_ p: CLLocationCoordinate2D?) {
     guard !previewOnly, let p, CLLocationCoordinate2DIsValid(p), abs(p.latitude)<85, !fetching,
           Date().timeIntervalSince(lastAttempt)>120 else { return }
@@ -55,9 +57,9 @@ final class LensVectorCache {
     let lat=(p.latitude*1000).rounded()/1000; let lon=(p.longitude*1000).rounded()/1000
     let dy=0.035; let dx=dy/max(0.1,cos(lat * .pi / 180))
     guard lon-dx > -180, lon+dx < 180 else { fetching=false; return }
-    Task { [weak self] in
+    requestTask = Task { [weak self] in
       guard let self else { return }
-      defer { self.fetching=false }
+      defer { self.fetching=false; self.requestTask=nil }
       let bbox=String(format:"%.5f,%.5f,%.5f,%.5f",lat-dy,lon-dx,lat+dy,lon+dx)
       let query="[out:json][timeout:15];(way[highway](\(bbox));way[waterway](\(bbox));way[natural~\"^(water|wood)$\"](\(bbox));way[landuse~\"^(forest|grass|meadow)$\"](\(bbox));way[\"piste:type\"](\(bbox)););out geom 1800;"
       guard let url=URL(string:"https://overpass-api.de/api/interpreter") else { return }
@@ -65,7 +67,7 @@ final class LensVectorCache {
       var request=URLRequest(url:url,timeoutInterval:22);request.httpMethod="POST";request.httpBody=payload.percentEncodedQuery?.data(using:.utf8);request.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type");request.setValue("LynxVario/1.5.2 (local map cache)",forHTTPHeaderField:"User-Agent")
       do {
         let (data,response)=try await URLSession.shared.data(for:request)
-        guard let response=response as? HTTPURLResponse, response.statusCode == 200, data.count<=8_000_000 else { return }
+        guard !Task.isCancelled, let response=response as? HTTPURLResponse, response.statusCode == 200, data.count<=8_000_000 else { return }
         let result=try JSONDecoder().decode(OSMResponse.self,from:data)
         var features:[LensVectorFeature]=[]
         for way in result.elements {
@@ -81,7 +83,7 @@ final class LensVectorCache {
           else { kind="grass" }
           features.append(.init(kind:kind,closed:closed,points:points))
         }
-        guard !features.isEmpty else { return }
+        guard !Task.isCancelled, !features.isEmpty else { return }
         // Draw land polygons first, then waterways and roads above them.
         features.sort { rank($0.kind) < rank($1.kind) }
         let tile=LensVectorTile(center:.init(lat:lat,lon:lon),fetchedAt:Date(),features:features)
