@@ -68,36 +68,30 @@ import UIKit
 
 @main
 struct LensPreviewApp: App {
+  private let configureError: String?
   init() {
-    let documents = FileManager.default.urls(
-      for: .documentDirectory, in: .userDomainMask
-    )[0]
-    PreviewLog.note("app init", in: documents)
-    // Deliberately NOTHING else here — no configure(), no model.
-    // Run #70 proved that in the simulator this target cannot
-    // follow the sample/production shell literally: configure()
-    // cannot succeed before the mock kit is enabled (it throws
-    // WearablesError 0), and creating GlassesModel in init then
-    // traps inside MWDATCore (_assertionFailure reached from
-    // GlassesModel.init — run #70's .ips), because the model's
-    // init touches Wearables.shared while the SDK is still
-    // unconfigured. On real hardware configure() succeeds in
-    // init, which is why the production app — same shell — is
-    // unaffected. For THIS target everything DAT-related happens
-    // in LensPreviewScreen.run(), in the only order a simulator
-    // run has ever survived (run #55): enable the mock kit first,
-    // then configure, then create the model.
+    let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    PreviewLog.note("app init; signed simulator preview", in: documents)
+    // Follow the SDK's documented launch ordering. The prior unsigned run
+    // aborted inside MockDeviceKit.enable before configure was reached.
+    // An explicit simulator ad-hoc signature carries the sample's entitlements.
+    do {
+      try Wearables.configure()
+      configureError = nil
+      PreviewLog.note("wearables configured at launch", in: documents)
+    } catch {
+      let detail = String(reflecting: error)
+      configureError = detail
+      PreviewLog.note("configure at launch failed: \(detail)", in: documents)
+    }
   }
 
   var body: some Scene {
     WindowGroup {
-      LensPreviewScreen()
+      LensPreviewScreen(configureError: configureError)
         .onOpenURL { url in
-          // Same URL-callback routing as the production app and the
-          // getting-started guide: DAT callbacks go to handleUrl.
-          Task {
-            _ = try? await Wearables.shared.handleUrl(url)
-          }
+          guard configureError == nil else { return }
+          Task { _ = try? await Wearables.shared.handleUrl(url) }
         }
     }
   }
@@ -173,9 +167,8 @@ private struct MockPreviewRepresentable: UIViewRepresentable {
 }
 
 struct LensPreviewScreen: View {
-  // Created inside run() once the mock kit is enabled and
-  // configure() has succeeded (see LensPreviewApp.init for why it
-  // cannot be created at launch in the simulator).
+  let configureError: String?
+  // Created inside run() only after successful launch configuration and pairing.
   @State private var glasses: GlassesModel?
 
   @State private var mockDisplay: (any MockDisplayKit)?
@@ -239,6 +232,7 @@ struct LensPreviewScreen: View {
     for (name,image) in native { if let png=image.pngData(){try? png.write(to:documents.appendingPathComponent("\(name).png"),options:.atomic)} }
     PreviewLog.note("native diagnostics captured; sample map present: \(demoTile != nil)", in: documents)
     do {
+      if let configureError { throw PreviewError.timedOut("SDK configure failed before Mock enable: " + configureError) }
       // 1. Settle before touching the kit. In the sample, enable()
       //    happens from a user action seconds after launch, with
       //    configure() long since attempted in App.init; CI has no
@@ -270,9 +264,7 @@ struct LensPreviewScreen: View {
       //    model's own streams below are the second opinion — but
       //    the log line separates "mock never became ready" from
       //    "session gate never opened".
-      // The SDK singleton cannot safely be touched before configure succeeds.
-      try Wearables.configure()
-      PreviewLog.note("wearables configured", in: documents)
+      // SDK was configured successfully at launch; do not reconfigure.
       let ready = await mock.waitUntilDeviceIsReady(device.deviceIdentifier)
       PreviewLog.note("mock device ready=\(ready)", in: documents)
 
