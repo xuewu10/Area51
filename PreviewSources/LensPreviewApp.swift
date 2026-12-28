@@ -110,6 +110,21 @@ struct LensPreviewScreen: View {
       for: .documentDirectory, in: .userDomainMask
     )[0]
     PreviewLog.note("run started", in: documents)
+    // Capture the production renderer first, before touching the SDK.
+    // These are native iOS-rendered images, not official Mock screenshots.
+    // Keep them even if the simulator's DAT registration fails.
+    let demoTile: LensVectorTile? = Bundle.main.url(forResource: "demo-vectors", withExtension: "json").flatMap { url in
+      (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(LensVectorTile.self, from: $0) }
+    }
+    let demo = DemoFlight.snapshot
+    let native: [(String,UIImage)] = [
+      ("native-screen-0-instruments", LensHUDRenderer.instruments(demo,lang:.zh,battery:86,linked:true,altitudeCurve:false)),
+      ("native-screen-0-altcurve", LensHUDRenderer.instruments(demo,lang:.zh,battery:86,linked:true,altitudeCurve:true)),
+      ("native-screen-1-data", LensHUDRenderer.data(demo,lang:.zh,battery:86,linked:true)),
+      ("native-screen-2-map", LensHUDRenderer.map(demo,lang:.zh,heading:45,headingFromGlasses:true,tile:demoTile))
+    ]
+    for (name,image) in native { try? image.pngData()?.write(to: documents.appendingPathComponent("\(name).png"),options:.atomic) }
+    PreviewLog.note("native renderer captured; sample vector map: \(demoTile != nil)", in: documents)
     do {
       // 1. Configure FIRST, then enable the mock kit — the order
       //    in Meta's own MockDeviceKitTestCase (setUp: configure,
@@ -174,6 +189,7 @@ struct LensPreviewScreen: View {
       // Fixed demo flight — no sensors are started in this target,
       // so the lens screens render the same values on every run.
       glasses.snapshotProvider = { DemoFlight.snapshot }
+      if let demoTile { glasses.seedHUDMapForPreview(demoTile) }
       glasses.languageProvider = { .zh }
       PreviewLog.note("model created", in: documents)
       glasses.beginObserving()
@@ -303,8 +319,8 @@ private enum PreviewError: LocalizedError {
 /// clean render per screen switch.
 private enum DemoFlight {
   static let snapshot: GlassesSnapshot = {
-    let takeoff = CLLocationCoordinate2D(latitude: 45.9086, longitude: -63.2417)
-    let center = CLLocationCoordinate2D(latitude: 45.9170, longitude: -63.2330)
+    let takeoff = CLLocationCoordinate2D(latitude: 45.600, longitude: -63.5607)
+    let center = CLLocationCoordinate2D(latitude: 45.610, longitude: -63.5564)
     // A gentle climbing arc from takeoff to the current position.
     var track: [CLLocationCoordinate2D] = []
     track.reserveCapacity(25)
