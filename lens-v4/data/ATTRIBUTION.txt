@@ -1,0 +1,4 @@
+Map data © OpenStreetMap contributors. ODbL 1.0.
+https://www.openstreetmap.org/copyright
+Sample extract: Wentworth, Nova Scotia, Canada, source bounding box -63.593,45.585,-63.520,45.635, fetched 2026-12-28 UTC.
+The JSON stores projected preview coordinates for 316 map features, not a production navigation dataset.
