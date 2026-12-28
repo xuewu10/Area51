@@ -146,7 +146,7 @@ final class GlassesModel {
     filter: { $0.supportsDisplay() }
   )
 
-  var displayRateHz: Double = 5
+  var displayRateHz: Double = 10
 
   init() {
     self.wearables = Wearables.shared
@@ -697,7 +697,9 @@ final class GlassesModel {
       // Re-prime at two bounded times even when the instrument data is static.
       var primes = 2
       var nextPrime = Date().addingTimeInterval(1.5)
+      let clock = ContinuousClock()
       while !Task.isCancelled {
+        let cycleStart = clock.now
         guard let snapshot = self.snapshotProvider?() else {
           try? await Task.sleep(for: .milliseconds(500))
           continue
@@ -707,13 +709,16 @@ final class GlassesModel {
         if snapshot.isFlying { self.hudMap.cancelNetwork() }
         else { self.hudMap.refreshNear(snapshot.coordinate) }
         let key = self.screenKey(snapshot)
-        let interval = snapshot.isFlying ? 1.0 / max(1, min(5, self.displayRateHz)) : 0.5
+        // Ground and in-flight share the user-selected target cadence.
+        let interval = 1.0 / max(1, min(10, self.displayRateHz))
         let prime = primes > 0 && Date() >= nextPrime
         if prime { primes -= 1; nextPrime = Date().addingTimeInterval(1.5) }
         if (prime || key != self.lastRenderedScreenKey), await self.render(snapshot) {
           self.lastRenderedScreenKey = key
         }
-        try? await Task.sleep(for: .seconds(interval))
+        // Count rendering/transport time in the interval; never queue overlapping sends.
+        let remaining = Duration.seconds(interval) - cycleStart.duration(to: clock.now)
+        if remaining > .zero { try? await Task.sleep(for: remaining) }
       }
     }
   }

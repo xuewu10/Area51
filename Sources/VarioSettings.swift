@@ -106,7 +106,7 @@ final class VarioSettings {
   var language: AppLanguage {
     didSet { defaults.set(language.rawValue, forKey: "language") }
   }
-  /// Glasses display refresh rate while flying.
+  /// Target glasses display refresh rate on the ground and in flight.
   var displayRateHz: Double {
     didSet { defaults.set(displayRateHz, forKey: "displayRateHz") }
   }
@@ -129,6 +129,13 @@ final class VarioSettings {
     sinkToneEnabled = defaults.object(forKey: "sinkToneEnabled") as? Bool ?? true
     deadBand = DeadBand(rawValue: defaults.string(forKey: "deadBand") ?? "") ?? .standard
     language = AppLanguage(rawValue: defaults.string(forKey: "language") ?? "") ?? .zh
-    displayRateHz = defaults.object(forKey: "displayRateHz") as? Double ?? 5
+    // Build 22 honors the requested 10 Hz default on upgrade, then retains later choices.
+    if defaults.bool(forKey: "displayRate10HzMigrated") {
+      displayRateHz = defaults.object(forKey: "displayRateHz") as? Double == 5 ? 5 : 10
+    } else {
+      displayRateHz = 10
+      defaults.set(10.0, forKey: "displayRateHz")
+      defaults.set(true, forKey: "displayRate10HzMigrated")
+    }
   }
 }
