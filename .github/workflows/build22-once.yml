@@ -1,0 +1,103 @@
+name: Build 22 10 Hz, north-up IMU and disconnect validation
+on:
+  push:
+    branches: [build22-10hz-once-20261228]
+    paths: [.github/workflows/build22-once.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.head_commit.message == 'Build 22 10 Hz one-time validation'
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Xcode project
+        run: |
+          if [ -d /Applications/Xcode_27.1.app ]; then sudo xcode-select -s /Applications/Xcode_27.1.app; fi
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Compile official Mock Device Kit preview
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project LynxVario.xcodeproj -scheme LynxVarioPreview -destination 'generic/platform=iOS Simulator' -derivedDataPath PreviewDerivedData -skipPackagePluginValidation CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual AD_HOC_CODE_SIGNING_ALLOWED=YES build 2>&1 | tee build22-preview.log
+      - name: Run official mock and collect actual lens screenshots
+        shell: bash
+        run: |
+          set -e
+          APP_PATH=PreviewDerivedData/Build/Products/Debug-iphonesimulator/LynxVarioPreview.app
+          test -d "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH" 2>&1 | tee simulator-entitlements.log
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin)
+          for runtime, devices in sorted(d["devices"].items(),reverse=True):
+              if "iOS" in runtime:
+                  for dev in devices:
+                      if dev.get("isAvailable") and "iPhone" in dev["name"] and "Duo" not in dev["name"]:
+                          print(dev["udid"]);sys.exit(0)
+          sys.exit(1)')
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP_PATH"
+          CONTAINER=$(xcrun simctl get_app_container "$UDID" com.area51.lynxvario.preview data)
+          mkdir -p hud-screens/diag
+          xcrun simctl launch "$UDID" com.area51.lynxvario.preview || true
+          for i in $(seq 1 36); do
+            [ ! -f "$CONTAINER/Documents/preview-done.txt" ] || break
+            sleep 5
+          done
+          cp "$CONTAINER/Documents"/native-screen-*.png hud-screens/diag/ 2>/dev/null || true
+          cp "$CONTAINER/Documents"/lens-screen-*.png hud-screens/ 2>/dev/null || true
+          cp "$CONTAINER/Documents"/preview-*.txt hud-screens/diag/ 2>/dev/null || true
+          find ~/Library/Logs/DiagnosticReports -name 'LynxVarioPreview*' -mmin -25 -exec cp {} hud-screens/diag/ \; 2>/dev/null || true
+          xcrun simctl io "$UDID" screenshot --display=1 hud-screens/diag/phone-full.png || true
+          cat "$CONTAINER/Documents/preview-progress.txt" || true
+          cat "$CONTAINER/Documents/preview-done.txt" || true
+          ls -lh hud-screens/
+          grep -q '^done ' "$CONTAINER/Documents/preview-done.txt"
+          for f in lens-screen-0-start lens-screen-0-instruments lens-screen-0-altcurve lens-screen-1-data lens-screen-2-map lens-screen-2-map-turned; do
+            test -s "hud-screens/$f.png"
+            sips -g pixelWidth -g pixelHeight "hud-screens/$f.png" | tee /tmp/hud-size.txt
+            grep -q 'pixelWidth: 600' /tmp/hud-size.txt
+            grep -q 'pixelHeight: 600' /tmp/hud-size.txt
+          done
+      - name: Upload real Mock screenshots and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build22-official-preview
+          path: hud-screens/
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Compile device IPA only after official screenshots pass
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project LynxVario.xcodeproj -scheme LynxVario -configuration Release -destination 'generic/platform=iOS' -derivedDataPath DerivedData -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build 2>&1 | tee build22-device.log
+          mkdir -p Payload
+          cp -R DerivedData/Build/Products/Release-iphoneos/LynxVario.app Payload/
+          zip -qry LynxVario-Build22-unsigned.ipa Payload
+          unzip -tq LynxVario-Build22-unsigned.ipa
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LynxVario-Build22-10hz-unsigned
+          path: LynxVario-Build22-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload compile logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build22-compiler-logs
+          path: |
+            build22-device.log
+            build22-preview.log
+            simulator-entitlements.log
+          if-no-files-found: warn
+          retention-days: 1
