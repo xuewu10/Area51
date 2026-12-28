@@ -1,0 +1,50 @@
+name: Build 19 - one-time unsigned IPA
+on:
+  push:
+    branches:
+      - build19-once-20261228
+    paths:
+      - .github/workflows/build19-once.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.head_commit.message == 'Build 19: one-time unsigned IPA'
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Xcode and prepare project
+        run: |
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned device app
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project LynxVario.xcodeproj -scheme LynxVario -configuration Release -destination 'generic/platform=iOS' -derivedDataPath DerivedData -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build 2>&1 | tee build.log
+          mkdir -p Payload
+          cp -R DerivedData/Build/Products/Release-iphoneos/LynxVario.app Payload/
+          zip -qry LynxVario-Build19-unsigned.ipa Payload
+          unzip -tq LynxVario-Build19-unsigned.ipa
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LynxVario-Build19-unsigned
+          path: LynxVario-Build19-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 1
