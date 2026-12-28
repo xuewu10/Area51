@@ -20,26 +20,136 @@ import UIKit
 // PNG snapshot of the 600x600 preview view per screen into Documents,
 // and drops a `preview-done.txt` marker the CI script polls for.
 //
-// API usage mirrors Meta's official DisplayAccess sample
-// (facebook/meta-wearables-dat-ios, samples/DisplayAccess) and the
-// SDK's mockdevice-testing skill doc: MockDeviceKit.enable() starts
-// from a registered, permissions-granted state, pairGlasses(model:
-// .metaRayBanDisplay), then powerOn / unfold / don, after which the
-// normal Wearables session + addDisplay() flow renders into the mock
-// display exactly as it would into real glasses.
+// SHELL (rebuilt 2026-12-27): the entry now mirrors Meta's official
+// DisplayAccess sample app shell (facebook/meta-wearables-dat-ios,
+// samples/DisplayAccess) — the same shell our production
+// LynxVarioApp already uses — instead of the hand-rolled entry that
+// grew out of the run #53/#55/#62 fixes:
+//
+//   * DisplayAccessApp.init() calls `try Wearables.configure()` in a
+//     do/catch whose failure is only logged, then creates its view
+//     models (holding Wearables.shared) in init. Meta's
+//     MockDeviceKitTestCase (SDK mockdevice-testing skill doc) does
+//     the same: `try? Wearables.configure()` BEFORE
+//     `MockDeviceKit.shared.enable()`.
+//   * MockDeviceKit.enable() is NOT called at launch in the sample:
+//     a dedicated manager (LivePhonePreviewManager) owns the kit and
+//     enables it from a view-model action, long after the process is
+//     up. It then pairs .metaRayBanDisplay, powerOn + don, and polls
+//     deviceForIdentifier until linkState == .connected &&
+//     compatibility == .compatible before any session work.
+//   * The sample target carries an entitlements file
+//     (keychain-access-groups); project.yml now mirrors that for
+//     this target, and its UIBackgroundModes are the sample's three.
+//
+// Earlier entries diverged from that shell in exactly the places the
+// runs kept dying: no configure attempt before GlassesModel existed
+// (run #53: init -> MWDATCore assertionFailure), configure attempted
+// only inside the staging task (run #62), and enable() called from
+// the root view's first .task with the model created after pairing.
+// enable() still trapped intermittently in runs #57/#60/#62/#65 —
+// this rebuild removes every remaining structural difference from
+// the sample so the next CI run tests the SDK the way Meta ships it.
+//
+// RUN #70 CORRECTION (same day): the sample shell cannot be followed
+// literally in the simulator. Run #70's .ips shows the trap inside
+// GlassesModel.init() called from LensPreviewApp.init(): in the
+// simulator configure() in init always throws (WearablesError 0 —
+// the mock kit is not enabled yet, and only an enabled kit makes
+// configure succeed), and creating the model while the SDK is still
+// unconfigured asserts in MWDATCore. On real hardware configure()
+// succeeds in init, which is why the production app — same shell —
+// is unaffected. So for THIS target the model creation moved back
+// into the staging flow, in the only order a simulator run has ever
+// survived (run #55): enable() → configure() → create model →
+// observe. The rest of the sample shell (dedicated mock manager,
+// settle before enable, pair + readiness gate, entitlements) is
+// unchanged.
 
 @main
 struct LensPreviewApp: App {
-  // Nothing DAT-related happens in init: touching Wearables.shared
-  // before a successful configure() traps inside MWDATCore (run #53
-  // crash log: GlassesModel.init -> MWDATCore assertionFailure). All
-  // setup lives in LensPreviewScreen.run(), where every step is
-  // logged and failures land in the done marker instead of crashing
-  // the process.
+  init() {
+    let documents = FileManager.default.urls(
+      for: .documentDirectory, in: .userDomainMask
+    )[0]
+    PreviewLog.note("app init", in: documents)
+    // Deliberately NOTHING else here — no configure(), no model.
+    // Run #70 proved that in the simulator this target cannot
+    // follow the sample/production shell literally: configure()
+    // cannot succeed before the mock kit is enabled (it throws
+    // WearablesError 0), and creating GlassesModel in init then
+    // traps inside MWDATCore (_assertionFailure reached from
+    // GlassesModel.init — run #70's .ips), because the model's
+    // init touches Wearables.shared while the SDK is still
+    // unconfigured. On real hardware configure() succeeds in
+    // init, which is why the production app — same shell — is
+    // unaffected. For THIS target everything DAT-related happens
+    // in LensPreviewScreen.run(), in the only order a simulator
+    // run has ever survived (run #55): enable the mock kit first,
+    // then configure, then create the model.
+  }
+
   var body: some Scene {
     WindowGroup {
       LensPreviewScreen()
+        .onOpenURL { url in
+          // Same URL-callback routing as the production app and the
+          // getting-started guide: DAT callbacks go to handleUrl.
+          Task {
+            _ = try? await Wearables.shared.handleUrl(url)
+          }
+        }
     }
+  }
+}
+
+/// Owns the Mock Device Kit side of the staging, mirroring the
+/// DisplayAccess sample's LivePhonePreviewManager: a dedicated
+/// object holding the kit, separate from both the App entry and the
+/// production model, whose enable() runs from the view lifecycle —
+/// never from App.init.
+@MainActor
+final class PreviewMockManager {
+  private let kit = MockDeviceKit.shared
+  // Access SDK singleton only after successful configure().
+  private var wearables: WearablesInterface { Wearables.shared }
+
+  func enable() {
+    kit.enable()
+  }
+
+  /// Pair the simulated glasses and bring them to the worn,
+  /// connected state (the sample's in-app preview flow: powerOn +
+  /// don; MockDeviceKitTestCase adds unfold — the device only enters
+  /// Wearables' devices stream once powered on and unfolded).
+  func pairAndPrepare() throws -> MockGlasses {
+    let device = try kit.pairGlasses(model: .metaRayBanDisplay)
+    device.powerOn()
+    device.unfold()
+    device.don()
+    device.setBatteryLevel(86)
+    return device
+  }
+
+  /// The sample's explicit readiness gate: poll deviceForIdentifier
+  /// until the device reports linkState == .connected and
+  /// compatibility == .compatible (the sample allows 3 s; the
+  /// staging below has its own longer session-level wait, so this
+  /// gate gets 10 s and its result is logged either way).
+  func waitUntilDeviceIsReady(
+    _ deviceIdentifier: DeviceIdentifier, timeoutSeconds: Double = 10
+  ) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+      if let device = wearables.deviceForIdentifier(deviceIdentifier),
+        device.linkState == .connected,
+        device.compatibility() == .compatible
+      {
+        return true
+      }
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    return false
   }
 }
 
@@ -63,6 +173,11 @@ private struct MockPreviewRepresentable: UIViewRepresentable {
 }
 
 struct LensPreviewScreen: View {
+  // Created inside run() once the mock kit is enabled and
+  // configure() has succeeded (see LensPreviewApp.init for why it
+  // cannot be created at launch in the simulator).
+  @State private var glasses: GlassesModel?
+
   @State private var mockDisplay: (any MockDisplayKit)?
   @State private var status = "正在启动 Mock Device Kit…"
   @State private var box = PreviewViewBox()
@@ -110,74 +225,78 @@ struct LensPreviewScreen: View {
       for: .documentDirectory, in: .userDomainMask
     )[0]
     PreviewLog.note("run started", in: documents)
+    // Only diagnostics: never present these local renderer images as Meta Mock output.
+    let demoTile: LensVectorTile? = Bundle.main.url(forResource: "demo-vectors", withExtension: "json").flatMap { url in
+      (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(LensVectorTile.self, from: $0) }
+    }
+    let demo = DemoFlight.snapshot
+    let native: [(String,UIImage)] = [
+      ("native-screen-0-instruments", LensHUDRenderer.instruments(demo,lang:.zh,battery:86,linked:true,altitudeCurve:false)),
+      ("native-screen-0-altcurve", LensHUDRenderer.instruments(demo,lang:.zh,battery:86,linked:true,altitudeCurve:true)),
+      ("native-screen-1-data", LensHUDRenderer.data(demo,lang:.zh,battery:86,linked:true)),
+      ("native-screen-2-map", LensHUDRenderer.map(demo,lang:.zh,heading:45,headingFromGlasses:true,tile:demoTile,battery:86))
+    ]
+    for (name,image) in native { if let png=image.pngData(){try? png.write(to:documents.appendingPathComponent("\(name).png"),options:.atomic)} }
+    PreviewLog.note("native diagnostics captured; sample map present: \(demoTile != nil)", in: documents)
     do {
-      // 1. Configure FIRST, then enable the mock kit — the order
-      //    in Meta's own MockDeviceKitTestCase (setUp: configure,
-      //    then enable). Runs #57/#60 trapped inside the
-      //    MockDeviceKit call path at the same MWDATCore assertion
-      //    offset as run #53's "used before configure" trap when
-      //    enable() went first; run #55 survived that order, so it
-      //    looks like a race — either way, Meta's order removes it.
-      //    In the simulator the first configure() may throw (no
-      //    Meta AI app to validate against); if so, retry it after
-      //    enable(), when the mock fakes the registered state
-      //    configure() needs (that retry path succeeded in #55).
-      //    Create GlassesModel only after a configure succeeds —
-      //    its init touches Wearables.shared, which traps when the
-      //    SDK is unconfigured (run #53).
-      status = "正在配置 Wearables…"
-      var configured = false
-      do {
-        try Wearables.configure()
-        configured = true
-        PreviewLog.note("wearables configured", in: documents)
-      } catch {
-        PreviewLog.note("configure-first failed: \(error)", in: documents)
-      }
+      // 1. Settle before touching the kit. In the sample, enable()
+      //    happens from a user action seconds after launch, with
+      //    configure() long since attempted in App.init; CI has no
+      //    user, so the staging gives the process the same breathing
+      //    room after its first frame before enabling.
+      try await Task.sleep(for: .seconds(2))
+      PreviewLog.note("settle done, enabling mock kit", in: documents)
       status = "正在启动 Mock Device Kit…"
-      PreviewLog.note("enabling mock kit", in: documents)
-      MockDeviceKit.shared.enable()
+      let mock = PreviewMockManager()
+      mock.enable()
       PreviewLog.note("mock kit enabled", in: documents)
-      if !configured {
-        do {
-          try Wearables.configure()
-          PreviewLog.note("wearables configured (after enable)", in: documents)
-        } catch {
-          PreviewLog.note("configure-after-enable failed: \(error)", in: documents)
-          throw error
-        }
-      }
+
       // 2. Pair the simulated glasses and bring them to the worn,
       //    connected state BEFORE the model starts observing: the
       //    mock device only enters Wearables' devices stream after
       //    powerOn + unfold (Meta's mockdevice-testing skill), and
-      //    Meta's own worked example (Discussion #289) pairs and
-      //    powers the device before any selector/session machinery
-      //    starts watching.
+      //    the sample pairs and powers the device before any
+      //    selector/session machinery starts watching.
       status = "正在配对模拟眼镜…"
       PreviewLog.note("pairing mock glasses", in: documents)
-      let device = try MockDeviceKit.shared.pairGlasses(model: .metaRayBanDisplay)
+      let device = try mock.pairAndPrepare()
       PreviewLog.note("glasses paired", in: documents)
-      device.powerOn()
-      device.unfold()
-      device.don()
-      device.setBatteryLevel(86)
       mockDisplay = device.services.display
       PreviewLog.note("mock display assigned", in: documents)
 
-      // 3. Only now create the model and start observing; its
-      //    normal DAT flow sees the already-connected mock device,
-      //    auto-connect opens the session and starts the display.
-      //    Fall back to a manual connect if auto-connect has not
-      //    fired after a while.
-      let glasses = GlassesModel()
-      // Fixed demo flight — no sensors are started in this target,
-      // so the lens screens render the same values on every run.
-      glasses.snapshotProvider = { DemoFlight.snapshot }
-      glasses.languageProvider = { .zh }
-      PreviewLog.note("model created", in: documents)
-      glasses.beginObserving()
+      // 3. The sample's readiness gate, logged: linkState
+      //    .connected + compatibility .compatible via
+      //    deviceForIdentifier. A miss here is not fatal — the
+      //    model's own streams below are the second opinion — but
+      //    the log line separates "mock never became ready" from
+      //    "session gate never opened".
+      // The SDK singleton cannot safely be touched before configure succeeds.
+      try Wearables.configure()
+      PreviewLog.note("wearables configured", in: documents)
+      let ready = await mock.waitUntilDeviceIsReady(device.deviceIdentifier)
+      PreviewLog.note("mock device ready=\(ready)", in: documents)
+
+      // 5. Create the model only now: its init touches
+      //    Wearables.shared, which asserts while the SDK is
+      //    unconfigured (run #70 crash). The demo-flight providers
+      //    are attached before observing starts, so the first
+      //    render already shows the demo values.
+      PreviewLog.note("creating glasses model", in: documents)
+      let model = GlassesModel()
+      model.snapshotProvider = { DemoFlight.snapshot }
+      if let demoTile { model.seedHUDMapForPreview(demoTile) }
+      model.languageProvider = { .zh }
+      self.glasses = model
+      PreviewLog.note("glasses model created", in: documents)
+      let glasses = model
+
+      // 6. Only now start the model observing; its normal DAT flow
+      //    sees the already-connected mock device, auto-connect
+      //    opens the session and starts the display. Fall back to a
+      //    manual connect if auto-connect has not fired after a
+      //    while.
       PreviewLog.note("observing for display connection", in: documents)
+      glasses.beginObserving()
       status = "正在连接模拟眼镜的显示…"
       var waited = 0.0
       var lastStateLog = -5.0
@@ -200,7 +319,7 @@ struct LensPreviewScreen: View {
         waited += 0.25
       }
 
-      // 4. Stage each lens screen, let it render, snapshot the
+      // 7. Stage each lens screen, let it render, snapshot the
       //    600x600 preview view.
       PreviewLog.note("display connected", in: documents)
       status = "显示已连接，正在逐屏截图…"
@@ -250,9 +369,10 @@ struct LensPreviewScreen: View {
 
   private func capture(file: String, documents: URL) -> Bool {
     guard let view = box.view else { return false }
-    let renderer = UIGraphicsImageRenderer(bounds: view.bounds)
+    let format = UIGraphicsImageRendererFormat(); format.scale = 1
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 600,height: 600),format:format)
     let image = renderer.image { _ in
-      view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+      view.drawHierarchy(in: CGRect(x:0,y:0,width:600,height:600), afterScreenUpdates: true)
     }
     guard let data = image.pngData() else { return false }
     do {
@@ -303,8 +423,8 @@ private enum PreviewError: LocalizedError {
 /// clean render per screen switch.
 private enum DemoFlight {
   static let snapshot: GlassesSnapshot = {
-    let takeoff = CLLocationCoordinate2D(latitude: 45.9086, longitude: -63.2417)
-    let center = CLLocationCoordinate2D(latitude: 45.9170, longitude: -63.2330)
+    let takeoff = CLLocationCoordinate2D(latitude: 45.600, longitude: -63.5607)
+    let center = CLLocationCoordinate2D(latitude: 45.610, longitude: -63.5564)
     // A gentle climbing arc from takeoff to the current position.
     var track: [CLLocationCoordinate2D] = []
     track.reserveCapacity(25)

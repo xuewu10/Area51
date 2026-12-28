@@ -58,9 +58,8 @@ final class GlassesModel {
   var onDismissSummary: (() -> Void)?
 
   /// Lens screen: 0 = instruments, 1 = data, 2 = map (v1.3.0 three-screen
-  /// layout per the approved preview). Switched from the lens buttons
-  /// (Neural Band focus + pinch), from the phone, or — since v1.5.1 —
-  /// by swiping, when the experimental Inputs capability is attached
+  /// layout per the approved V4). Switched by swiping when the
+  /// experimental Inputs capability is attached
   /// (see attachInputs).
   private(set) var lensScreen: Int = 0
   func showMap() { lensScreen = 2; lastRenderedScreenKey = "" }
@@ -102,10 +101,10 @@ final class GlassesModel {
   var language: AppLanguage { languageProvider?() ?? .zh }
   func tx(_ zh: String, _ en: String) -> String { language == .en ? en : zh }
 
-  @ObservationIgnored private var cachedMapImage: UIImage?
-  @ObservationIgnored private var cachedMapCenter: CLLocationCoordinate2D?
-  @ObservationIgnored private var cachedMapTime: Date?
-  @ObservationIgnored private var cachedMapHeadingBucket: Int = -1
+  @ObservationIgnored private let hudMap = LensVectorCache()
+  @ObservationIgnored private var headingLastSeen: Date?
+  /// Only called by the simulator target; production never ships a demo region.
+  func seedHUDMapForPreview(_ tile: LensVectorTile) { hudMap.seedForPreview(tile); lastRenderedScreenKey = "" }
 
   @ObservationIgnored private let wearables: WearablesInterface
   @ObservationIgnored private var registrationState: RegistrationState
@@ -525,8 +524,8 @@ final class GlassesModel {
         }
       }
     } catch {
-      // Experimental capability unavailable for this app/device:
-      // live with buttons only (the official sample does the same).
+      // Experimental capability unavailable: swipes are unavailable.
+      // Keep the instrument page; no synthetic gestures or page buttons.
       inputs = nil
     }
   }
@@ -553,9 +552,9 @@ final class GlassesModel {
       } else if name.contains("right") {
         nextScreen()
       }
+    case .select:
+      if lensScreen == 0 { toggleLensCurve() }
     default:
-      // .select / .back / .button / .capture keep their system or
-      // Display-button meanings; nothing to do here.
       break
     }
   }
@@ -587,6 +586,7 @@ final class GlassesModel {
             field: (Double(field.x), Double(field.y), Double(field.z))
           ) {
             self.glassesHeadingDeg = bearing
+            self.headingLastSeen = Date()
           }
         }
       }
@@ -611,6 +611,7 @@ final class GlassesModel {
       motion = nil
     }
     glassesHeadingDeg = nil
+    headingLastSeen = nil
     dragAccumulatedX = 0
   }
 
@@ -657,19 +658,12 @@ final class GlassesModel {
           try? await Task.sleep(for: .milliseconds(500))
           continue
         }
+        // Warm the nearby map while on the ground; in flight update the
+        // region when viewing the map. Region requests are throttled/cached.
+        if !snapshot.isFlying || self.lensScreen == 2 { self.hudMap.refreshNear(snapshot.coordinate) }
         let key = self.screenKey(snapshot)
-        let interval: Double
-        if snapshot.isFlying {
-          interval = 1.0 / max(1, self.displayRateHz)
-        } else {
-          interval = 1.0
-        }
-        // v1.4.2: send only when the screen's displayed content actually
-        // changed. Earlier builds re-sent the whole view (buttons
-        // included) 5x/s whenever flying, so the lens buttons were
-        // rebuilt constantly, jittered, and could not be selected.
-        if key != self.lastRenderedScreenKey {
-          await self.render(snapshot)
+        let interval = snapshot.isFlying ? 1.0 / max(1, min(5, self.displayRateHz)) : 0.5
+        if key != self.lastRenderedScreenKey, await self.render(snapshot) {
           self.lastRenderedScreenKey = key
         }
         try? await Task.sleep(for: .seconds(interval))
@@ -679,159 +673,49 @@ final class GlassesModel {
 
   private func screenKey(_ s: GlassesSnapshot) -> String {
     if s.summary != nil { return "summary" }
-    // v1.5.1: the lens follows the phone UI language; a language
-    // switch must re-render even when no value moved.
-    let lang = language.rawValue
+    func q(_ x: Double?, _ scale: Double = 1) -> String {
+      guard let x, x.isFinite else { return "-" }; return String(format:"%.0f",x*scale)
+    }
+    let common = [language.rawValue, String(batteryLevel ?? -1), String(displayConnected), String(s.isFlying), String(s.barometerAvailable), q(s.gpsAccuracy), q(s.flightElapsed), q(s.climbRate,10), q(s.altitude), q(s.heightAboveTakeoff), q(s.groundSpeedKmh), q(s.glideRatio,10)]
+    let extra: [String]
     if lensScreen == 2 {
-      let lat = s.coordinate.map { Int(($0.latitude * 2000).rounded()) } ?? 0
-      let lon = s.coordinate.map { Int(($0.longitude * 2000).rounded()) } ?? 0
-      // The big map draws climb and heading into the image, so the
-      // key covers them too (heading in 15° buckets — finer would
-      // re-render on every head movement).
-      let heading = effectiveHeadingDeg(s).map { Int($0 / 15) } ?? -1
-      return "map|\(lat)|\(lon)|\(Int(s.heightAboveTakeoff / 5))|\(s.isFlying)|\(heading)|\(Int((s.climbRate * 2).rounded()))|\(lang)"
+      extra = [q(s.coordinate?.latitude,15000),q(s.coordinate?.longitude,15000),q(effectiveHeadingDeg(s),1.0/3),String(freshGlassesHeading != nil),q(s.courseDeg),String(hudMap.revision),String(s.track.count),q(s.track.last?.latitude,15000),q(s.track.last?.longitude,15000)]
+    } else if lensScreen == 1 {
+      extra = [q(s.windSpeedKmh),q(s.windFromDeg),q(s.distanceKm,10),q(s.maxClimb,10),q(s.maxSink,10),q(s.courseDeg)]
+    } else {
+      let hist = lensShowsAltitudeCurve ? s.altitudeHistory : s.climbHistory
+      extra = [String(lensShowsAltitudeCurve),String(hist.count),q(hist.last, lensShowsAltitudeCurve ? 1 : 10)]
     }
-    // v1.4.2: no constant "flying" key — every screen keys on its
-    // displayed values (below), so in-flight sends also happen only
-    // when a displayed value actually changes.
-    if lensScreen == 1 {
-      // Data screen: key on its displayed values so it refreshes as
-      // they move even on the ground.
-      return String(format: "data|%.0f|%@|%.1f|%.0f|%d|%@",
-                    s.windSpeedKmh ?? -1,
-                    s.windFromDeg.map { String(format: "%.0f", $0) } ?? "-",
-                    s.distanceKm, s.altitude, batteryLevel ?? -1, lang)
-    }
-    // Instruments screen doubles as the always-on home view: key on the
-    // displayed values so the lens refreshes as the numbers move. The
-    // curve history count keys the climb curve; in altitude-curve
-    // mode the latest altitude (5 m buckets) keys it instead, since
-    // the sample count barely moves once the window is full.
-    if lensShowsAltitudeCurve {
-      return String(format: "instA|%+.1f|%.0f|%.0f|%d|%@",
-                    s.climbRate, s.altitude, s.groundSpeedKmh,
-                    Int(s.altitude / 5), lang)
-    }
-    return String(format: "inst|%+.1f|%.0f|%.0f|%d|%@", s.climbRate, s.altitude, s.groundSpeedKmh, s.climbHistory.count, lang)
+    return ([String(lensScreen)] + common + extra).joined(separator:"|")
   }
 
-  /// Heading for the map: the glasses' own Motion bearing when it
-  /// is streaming, else the GPS course, else nil (north-up).
-  private func effectiveHeadingDeg(_ s: GlassesSnapshot) -> Double? {
-    glassesHeadingDeg ?? s.courseDeg
+  private var freshGlassesHeading: Double? {
+    guard let h=glassesHeadingDeg, h.isFinite, let date=headingLastSeen, Date().timeIntervalSince(date)<3 else { return nil }
+    return h
   }
-
-  private func render(_ s: GlassesSnapshot) async {
-    guard let display else { return }
+  private func effectiveHeadingDeg(_ s: GlassesSnapshot) -> Double? { freshGlassesHeading ?? s.courseDeg }
+  private func render(_ s: GlassesSnapshot) async -> Bool {
+    guard let display else { return false }
     do {
-      if let summary = s.summary {
-        try await display.send(summaryView(summary))
-      } else if lensScreen == 2 {
-        try await display.send(mapView(s))
-      } else if lensScreen == 1 {
-        try await display.send(dataView(s))
-      } else {
-        try await display.send(instrumentsView(s))
+      if let summary = s.summary { try await display.send(summaryView(summary)) }
+      else {
+        let image: UIImage
+        switch lensScreen {
+        case 2:
+          let tile=hudMap.tile(for:s.coordinate)
+          image=LensHUDRenderer.map(s,lang:language,heading:effectiveHeadingDeg(s),headingFromGlasses:freshGlassesHeading != nil,tile:tile,stale:tile.map{Date().timeIntervalSince($0.fetchedAt)>86400*7} ?? false,battery:batteryLevel,linked:displayConnected)
+        case 1: image=LensHUDRenderer.data(s,lang:language,battery:batteryLevel,linked:displayConnected)
+        default: image=LensHUDRenderer.instruments(s,lang:language,battery:batteryLevel,linked:displayConnected,altitudeCurve:lensShowsAltitudeCurve)
+        }
+        // DAT native Image is the RGB path. No native text/buttons are
+        // inserted into the three HUD screens, preserving the V4 canvas.
+        try await display.send(FlexBox(direction:.column,spacing:0,alignment:.center) { Image(image:image) })
       }
+      return true
     } catch {
       errorMessage = "Display send failed: \(error.localizedDescription)"
+      return false
     }
-  }
-
-  /// Map screen (v1.5.1, finalized preview): the satellite map fills
-  /// nearly the whole lens and the readouts are drawn into the image
-  /// as overlays — no separate text rows. The map rotates heading-up
-  /// on the glasses' own heading when Motion is streaming (GPS
-  /// course, then north-up, as fallbacks). The image refreshes at
-  /// most every 6 s, after moving ~40 m, or after the heading
-  /// bucket changes. Buttons stay: they are the one input that
-  /// always works (swipe via Inputs is additive).
-  private func mapView(_ s: GlassesSnapshot) async -> some DisplayableView {
-    var image = cachedMapImage
-    if let center = s.coordinate {
-      let moved = cachedMapCenter.map {
-        CLLocation(latitude: $0.latitude, longitude: $0.longitude)
-          .distance(from: CLLocation(latitude: center.latitude, longitude: center.longitude))
-      } ?? .infinity
-      let stale = cachedMapTime.map { Date().timeIntervalSince($0) > 6 } ?? true
-      let headingBucket = effectiveHeadingDeg(s).map { Int($0 / 15) } ?? -1
-      if image == nil || moved > 40 || stale || headingBucket != cachedMapHeadingBucket {
-        if let fresh = await LensMapRenderer.makeLensMapImage(
-          center: center, track: s.track,
-          takeoff: s.takeoffCoordinate,
-          courseDeg: s.courseDeg,
-          headingDeg: effectiveHeadingDeg(s),
-          overlay: mapOverlay(s)
-        ) {
-          cachedMapImage = fresh
-          cachedMapCenter = center
-          cachedMapTime = Date()
-          cachedMapHeadingBucket = headingBucket
-          image = fresh
-        }
-      }
-    }
-    return FlexBox(direction: .column, spacing: 8, alignment: .center) {
-      if let image {
-        Image(image: image)
-      } else {
-        Text(tx("地图加载中…", "Loading map…"), style: .body)
-      }
-      ButtonGroup {
-        Button(label: tx("仪表", "Instruments"), style: .primary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.showInstruments()
-          }
-        })
-        .actionRole(.primary)
-        Button(label: tx("数据", "Data"), style: .secondary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.showData()
-          }
-        })
-        if s.isFlying {
-          Button(label: tx("结束飞行", "End flight"), style: .secondary, onClick: { [weak self] in
-            Task { @MainActor in
-              self?.onStopFlight?()
-            }
-          })
-        } else {
-          Button(label: tx("开始飞行", "Start flight"), style: .secondary, onClick: { [weak self] in
-            Task { @MainActor in
-              self?.onStartFlight?()
-            }
-          })
-        }
-      }
-    }
-    .padding(16)
-    .background(.card)
-  }
-
-  /// Overlay strings drawn into the big map image.
-  private func mapOverlay(_ s: GlassesSnapshot) -> LensMapOverlay {
-    let headingText: String
-    if let heading = effectiveHeadingDeg(s) {
-      headingText = String(format: "%03.0f° %@", heading, Self.compass8(heading, language: language))
-    } else {
-      headingText = "—"
-    }
-    var landing: String? = nil
-    if let center = s.coordinate, let takeoff = s.takeoffCoordinate {
-      let km = CLLocation(latitude: center.latitude, longitude: center.longitude)
-        .distance(from: CLLocation(latitude: takeoff.latitude, longitude: takeoff.longitude)) / 1000
-      landing = String(format: "%@ %.1f km", tx("降落点", "Landing"), km)
-    }
-    return LensMapOverlay(
-      topLeftLines: [
-        String(format: "%+.1f m/s", s.climbRate),
-        String(format: "ALT %.0f m", s.altitude),
-        String(format: "AGL %.0f m", s.heightAboveTakeoff),
-      ],
-      headingText: headingText,
-      bottomLeft: String(format: "SPD %.0f km/h", s.groundSpeedKmh),
-      bottomRight: landing
-    )
   }
 
   /// Eight-wind compass label for a degree heading, per UI language.
@@ -840,124 +724,6 @@ final class GlassesModel {
       ? ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
       : ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
     return dirs[Int(((deg + 22.5).truncatingRemainder(dividingBy: 360)) / 45) % 8]
-  }
-
-  /// Screen 1 — instruments (v1.3.0 layout per the approved preview):
-  /// climb rate and altitude as the big primary numbers, the climb
-  /// curve under them, AGL / GPS / baro altitude as the secondary row,
-  /// ground speed / glide / G as the bottom row. Doubles as the home
-  /// view when not flying.
-  private func instrumentsView(_ s: GlassesSnapshot) -> some DisplayableView {
-    FlexBox(direction: .column, spacing: 10, alignment: .center) {
-      Text(topStatusLine(s), style: .body, color: .secondary)
-      Text(String(format: "%+.1f m/s", s.climbRate), style: .heading)
-      Text(String(format: "%@ %.0f m", tx("高度", "Altitude"), s.altitude), style: .heading)
-      // v1.5.1: the curve area switches between the climb-rate
-      // curve and the altitude history (finalized preview), via
-      // the toggle button below.
-      if lensShowsAltitudeCurve {
-        if let curve = altitudeCurveImage(s.altitudeHistory) {
-          Image(image: curve)
-        }
-      } else if let curve = climbCurveImage(s.climbHistory) {
-        Image(image: curve)
-      }
-      Text(altitudeRow(s), style: .body, color: .secondary)
-      Text(bottomRow(s), style: .body, color: .secondary)
-      Text("● ○ ○", style: .body, color: .secondary)
-      ButtonGroup {
-        if s.isFlying {
-          Button(label: tx("结束飞行", "End flight"), style: .primary, onClick: { [weak self] in
-            Task { @MainActor in
-              self?.onStopFlight?()
-            }
-          })
-          .actionRole(.primary)
-        } else {
-          Button(label: tx("开始飞行", "Start flight"), style: .primary, onClick: { [weak self] in
-            Task { @MainActor in
-              self?.onStartFlight?()
-            }
-          })
-          .actionRole(.primary)
-        }
-        Button(label: lensShowsAltitudeCurve ? tx("升降率曲线", "Lift curve") : tx("高度历史", "Altitude history"), style: .secondary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.toggleLensCurve()
-          }
-        })
-        Button(label: tx("数据", "Data"), style: .secondary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.showData()
-          }
-        })
-        Button(label: tx("地图", "Map"), style: .secondary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.showMap()
-          }
-        })
-        Button(label: tx("退出", "Exit"), style: .outline, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.disconnect()
-          }
-        })
-      }
-    }
-    .padding(16)
-    .background(.card)
-  }
-
-  /// Screen 2 — data: the secondary numbers that don't need watching
-  /// every second. Airspeed is an estimate from GPS ground speed plus
-  /// the estimated wind vector and is labelled 估算值 (approved
-  /// preview, v1.3.0).
-  private func dataView(_ s: GlassesSnapshot) -> some DisplayableView {
-    FlexBox(direction: .column, spacing: 10, alignment: .center) {
-      Text(tx("飞行数据", "Flight data"), style: .heading)
-      Text(windDataLine(s), style: .body)
-      Text(String(format: "%@ %.1f km", tx("已飞距离", "Distance"), s.distanceKm), style: .body)
-      Text("\(tx("飞行时长", "Flight time")) \(Self.clock(s.flightElapsed))", style: .body)
-      Text("\(tx("时钟", "Clock")) \(Self.wallClock())", style: .body, color: .secondary)
-      Text(airspeedLine(s), style: .body)
-      Text(gpsLine(s), style: .body, color: .secondary)
-      Text(String(format: "%@ %+.1f · %@ %+.1f", tx("最大上升", "Max climb"), s.maxClimb, tx("最大下沉", "Max sink"), s.maxSink), style: .body)
-      // v1.5.1: the battery cell shows the number only — no label
-      // text (finalized preview). Shown only when the device has
-      // reported a real level; an unknown level shows nothing
-      // rather than a made-up number.
-      if let batteryLevel {
-        Text("\(batteryLevel)%", style: .body)
-      }
-      Text("○ ● ○", style: .body, color: .secondary)
-      ButtonGroup {
-        Button(label: tx("仪表", "Instruments"), style: .primary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.showInstruments()
-          }
-        })
-        .actionRole(.primary)
-        Button(label: tx("地图", "Map"), style: .secondary, onClick: { [weak self] in
-          Task { @MainActor in
-            self?.showMap()
-          }
-        })
-        if s.isFlying {
-          Button(label: tx("结束飞行", "End flight"), style: .secondary, onClick: { [weak self] in
-            Task { @MainActor in
-              self?.onStopFlight?()
-            }
-          })
-        } else {
-          Button(label: tx("开始飞行", "Start flight"), style: .secondary, onClick: { [weak self] in
-            Task { @MainActor in
-              self?.onStartFlight?()
-            }
-          })
-        }
-      }
-    }
-    .padding(16)
-    .background(.card)
   }
 
   private func topStatusLine(_ s: GlassesSnapshot) -> String {

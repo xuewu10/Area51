@@ -17,8 +17,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Lynx Vario
-        CFBundleShortVersionString: "1.5.1"
-        CFBundleVersion: "19"
+        CFBundleShortVersionString: "1.5.2"
+        CFBundleVersion: "20"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIApplicationSceneManifest:
@@ -61,8 +61,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.area51.lynxvario
         PRODUCT_NAME: LynxVario
-        MARKETING_VERSION: "1.5.1"
-        CURRENT_PROJECT_VERSION: "19"
+        MARKETING_VERSION: "1.5.2"
+        CURRENT_PROJECT_VERSION: "20"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"
@@ -90,12 +90,23 @@ targets:
         excludes:
           - Info.plist
           - Assets.xcassets
+          - LynxVarioPreview.entitlements
+    # Mirror the DisplayAccess sample's entitlements (its target sets
+    # CODE_SIGN_ENTITLEMENTS to a file with exactly this keychain
+    # access group). XcodeGen generates the file from these
+    # properties at `xcodegen generate` time, like the Info.plist
+    # below; the generated file is excluded from the sources sweep.
+    entitlements:
+      path: PreviewSources/LynxVarioPreview.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)$(CFBundleIdentifier)
     info:
       path: PreviewSources/Info.plist
       properties:
         CFBundleDisplayName: Lynx Vario Preview
-        CFBundleShortVersionString: "1.5.1"
-        CFBundleVersion: "19"
+        CFBundleShortVersionString: "1.5.2"
+        CFBundleVersion: "20"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIApplicationSceneManifest:
@@ -112,12 +123,14 @@ targets:
           MetaAppID: $(META_APP_ID)
           ClientToken: $(CLIENT_TOKEN)
           TeamID: $(DEVELOPMENT_TEAM)
+        # The DisplayAccess sample declares exactly these three
+        # background modes; the preview starts no location or audio
+        # subsystems (no VarioModel is instantiated in this target),
+        # so the production target's extra modes are not mirrored.
         UIBackgroundModes:
           - processing
           - bluetooth-central
           - bluetooth-peripheral
-          - location
-          - audio
         NSBluetoothAlwaysUsageDescription: Connects to your Meta glasses to show flight data on the lens.
         NSLocalNetworkUsageDescription: Connects to your Meta glasses on the local network.
         NSBonjourServices:
@@ -140,8 +153,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.area51.lynxvario.preview
         PRODUCT_NAME: LynxVarioPreview
-        MARKETING_VERSION: "1.5.1"
-        CURRENT_PROJECT_VERSION: "19"
+        MARKETING_VERSION: "1.5.2"
+        CURRENT_PROJECT_VERSION: "20"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"
