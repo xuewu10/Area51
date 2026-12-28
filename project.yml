@@ -6,7 +6,7 @@ options:
 packages:
   MWDAT:
     url: https://github.com/facebook/meta-wearables-dat-ios
-    from: "1.0.0"
+    exactVersion: "1.2.0"
 targets:
   LynxVario:
     type: application
@@ -17,8 +17,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Lynx Vario
-        CFBundleShortVersionString: "1.5.2"
-        CFBundleVersion: "20"
+        CFBundleShortVersionString: "1.5.3"
+        CFBundleVersion: "21"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIApplicationSceneManifest:
@@ -61,8 +61,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.area51.lynxvario
         PRODUCT_NAME: LynxVario
-        MARKETING_VERSION: "1.5.2"
-        CURRENT_PROJECT_VERSION: "20"
+        MARKETING_VERSION: "1.5.3"
+        CURRENT_PROJECT_VERSION: "21"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"
@@ -105,8 +105,8 @@ targets:
       path: PreviewSources/Info.plist
       properties:
         CFBundleDisplayName: Lynx Vario Preview
-        CFBundleShortVersionString: "1.5.2"
-        CFBundleVersion: "20"
+        CFBundleShortVersionString: "1.5.3"
+        CFBundleVersion: "21"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIApplicationSceneManifest:
@@ -153,8 +153,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.area51.lynxvario.preview
         PRODUCT_NAME: LynxVarioPreview
-        MARKETING_VERSION: "1.5.2"
-        CURRENT_PROJECT_VERSION: "20"
+        MARKETING_VERSION: "1.5.3"
+        CURRENT_PROJECT_VERSION: "21"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"

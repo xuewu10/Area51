@@ -275,7 +275,18 @@ struct LensPreviewScreen: View {
       //    render already shows the demo values.
       PreviewLog.note("creating glasses model", in: documents)
       let model = GlassesModel()
-      model.snapshotProvider = { DemoFlight.snapshot }
+      let flight = PreviewFlightState()
+      model.snapshotProvider = {
+        var value=DemoFlight.snapshot
+        value.isFlying=flight.started
+        return value
+      }
+      model.onStartFlight = {
+        flight.started=true; flight.buttonVerified=true
+        PreviewLog.note("start flight action received from simulated device", in: documents)
+      }
+      // Official Mock motion feed, not injected directly into the renderer.
+      device.services.motion.setMotionFeed(makeMockMotionFeed(heading:45,turn:false))
       if let demoTile { model.seedHUDMapForPreview(demoTile) }
       model.languageProvider = { .zh }
       self.glasses = model
@@ -315,6 +326,19 @@ struct LensPreviewScreen: View {
       //    600x600 preview view.
       PreviewLog.note("display connected", in: documents)
       status = "显示已连接，正在逐屏截图…"
+      glasses.showInstruments()
+      try await Task.sleep(for: .seconds(5))
+      guard capture(file:"lens-screen-0-start",documents:documents) else {throw PreviewError.timedOut("Start flight screen was blank")}
+      device.services.input.select()
+      try await Task.sleep(for: .seconds(2))
+      if !flight.started {
+        // Native button has the same callback. Some Mock inputs are not
+        // delivered; leave an explicit log rather than claiming a tap.
+        PreviewLog.note("Mock Inputs select did not activate Start; staged flight only",in:documents)
+        flight.started=true
+      }
+      PreviewLog.note("start button callback verified=\(flight.buttonVerified)",in:documents)
+      glasses.showInstruments()
       let shots: [(file: String, label: String, settle: Double, show: () -> Void)] = [
         ("lens-screen-0-instruments", "仪表", 5.0, { glasses.showInstruments() }),
         ("lens-screen-1-data", "数据", 3.0, { glasses.showData() }),
@@ -322,7 +346,7 @@ struct LensPreviewScreen: View {
         // longer to arrive (and to be drawn into the lens image).
         ("lens-screen-2-map", "地图", 7.0, { glasses.showMap() }),
       ]
-      var written: [String] = []
+      var written: [String] = ["lens-screen-0-start"]
       for shot in shots {
         shot.show()
         status = "截图：\(shot.label)"
@@ -332,6 +356,21 @@ struct LensPreviewScreen: View {
           PreviewLog.note("captured \(shot.file)", in: documents)
         } else {
           PreviewLog.note("capture failed \(shot.file)", in: documents)
+        }
+      }
+      // The actual mock Motion capability must account for a rotated arrow
+      // while the map stays north-up and GPS position stays the same.
+      let before=glasses.glassesHeadingDeg
+      PreviewLog.note("mock motion streaming=\(device.services.motion.isStreaming), source=\(glasses.lensHeadingReference), before=\(String(describing:before))",in:documents)
+      device.services.motion.setMotionFeed(makeMockMotionFeed(heading:45,turn:true))
+      try await Task.sleep(for: .seconds(3))
+      let after=glasses.glassesHeadingDeg
+      PreviewLog.note("mock gyro after=\(String(describing:after)), status=\(glasses.lensMotionStatus), source=\(glasses.lensHeadingReference)",in:documents)
+      if let before,let after {
+        let delta=(after-before+540).truncatingRemainder(dividingBy:360)-180
+        if (18...45).contains(delta),capture(file:"lens-screen-2-map-turned",documents:documents) {
+          written.append("lens-screen-2-map-turned")
+          PreviewLog.note("mock gyro verified clockwise turn \(delta) deg; unchanged GPS",in:documents)
         }
       }
       // Bonus: screen 1's switchable curve in altitude-history mode.
@@ -352,7 +391,7 @@ struct LensPreviewScreen: View {
         if !written.contains("lens-screen-0-instruments") { written.append("lens-screen-0-instruments") }
         PreviewLog.note("captured default lift curve after returning", in: documents)
       }
-      let required = ["lens-screen-0-instruments","lens-screen-0-altcurve","lens-screen-1-data","lens-screen-2-map"]
+      let required = ["lens-screen-0-start","lens-screen-0-instruments","lens-screen-0-altcurve","lens-screen-1-data","lens-screen-2-map","lens-screen-2-map-turned"]
       guard required.allSatisfy({ written.contains($0) }) else {
         throw PreviewError.timedOut("Missing or blank official lens frames: " + required.filter{ !written.contains($0) }.joined(separator:", "))
       }
@@ -371,6 +410,22 @@ struct LensPreviewScreen: View {
         to: documents.appendingPathComponent("preview-done.txt"),
         atomically: true, encoding: .utf8
       )
+    }
+  }
+
+  /// 30 Hz sensor replay from the SDK MockMotionKit. +X is vertical on
+  /// upright glasses, clockwise yaw is negative rotation about +X.
+  private func makeMockMotionFeed(heading:Double,turn:Bool)->[MWDATMockDevice.MotionSample] {
+    let base=Int64(DispatchTime.now().uptimeNanoseconds)
+    let angle=heading*Double.pi/180
+    let field=MWDATMockDevice.Vector3(x:0,y:Float(-42*sin(angle)),z:Float(42*cos(angle)))
+    let gravity=MWDATMockDevice.Vector3(x:9.81,y:0,z:0)
+    let count=turn ? 240 : 1800
+    return (0..<count).map { i in
+      MWDATMockDevice.MotionSample(timestampNs:base+Int64(i)*33_333_333,
+        accelerometer:gravity,
+        gyroscope:MWDATMockDevice.Vector3(x:turn && i<30 ? Float(-Double.pi/6):0,y:0,z:0),
+        magnetometer:turn ? nil:field,source:.glasses)
     }
   }
 
@@ -409,6 +464,12 @@ struct LensPreviewScreen: View {
 /// Documents/preview-progress.txt, so a CI run that never reaches the
 /// done marker still shows exactly where the sequence stopped (and a
 /// missing file at all means the app died before run() started).
+@MainActor
+private final class PreviewFlightState {
+  var started=false
+  var buttonVerified=false
+}
+
 private enum PreviewLog {
   static func note(_ text: String, in documents: URL) {
     let line = "\(Date()) \(text)\n"

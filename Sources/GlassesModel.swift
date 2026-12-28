@@ -127,6 +127,14 @@ final class GlassesModel {
   @ObservationIgnored private var dragAccumulatedX: Double = 0
   @ObservationIgnored private var motion: Motion?
   @ObservationIgnored private var motionTask: Task<Void, Never>?
+  @ObservationIgnored private var motionStateToken: AnyListenerToken?
+  @ObservationIgnored private var motionErrorToken: AnyListenerToken?
+  @ObservationIgnored private var headingFusion = LensHeadingFusion()
+  @ObservationIgnored private var headingReference: LensHeadingFusion.Reference?
+  @ObservationIgnored private var motionStatus = "unavailable"
+  @ObservationIgnored private var lastStartRequest = Date.distantPast
+  var lensMotionStatus: String { motionStatus }
+  var lensHeadingReference: String { headingReference?.rawValue ?? "none" }
   @ObservationIgnored private var currentDeviceIds: [DeviceIdentifier] = []
   @ObservationIgnored private var linkStateTokens: [DeviceIdentifier: AnyListenerToken] = [:]
   @ObservationIgnored private var compatibilityTokens: [DeviceIdentifier: AnyListenerToken] = [:]
@@ -553,7 +561,10 @@ final class GlassesModel {
         nextScreen()
       }
     case .select:
-      if lensScreen == 0 { toggleLensCurve() }
+      if lensScreen == 0, let s=snapshotProvider?() {
+        if s.isFlying { toggleLensCurve() }
+        else if s.summary == nil { requestStartFlight() }
+      }
     default:
       break
     }
@@ -570,30 +581,49 @@ final class GlassesModel {
   private func attachMotion(on session: DeviceSession) {
     guard motion == nil else { return }
     do {
-      guard let attached = try session.addMotion(configuration: MotionConfiguration(samplingRate: .hz10)) else {
-        return
+      guard let attached = try session.addMotion(configuration: MotionConfiguration(samplingRate: .hz30)) else {
+        motionStatus = "unavailable"; return
       }
-      motion = attached
+      motion = attached; motionStatus = "waiting"
+      motionStateToken = attached.statePublisher.listen { [weak self] state in
+        Task { @MainActor in
+          guard let self else { return }
+          switch state {
+          case .started: if self.headingLastSeen == nil { self.motionStatus = "waiting" }
+          case .starting: self.motionStatus = "waiting"
+          case .stopped, .stopping: self.motionStatus = "stopped"
+          @unknown default: self.motionStatus = "unknown"
+          }
+        }
+      }
+      motionErrorToken = attached.errorPublisher.listen { [weak self] error in
+        Task { @MainActor in self?.motionStatus = "error:" + String(describing:error) }
+      }
       let samples = attached.samples
       motionTask = Task { [weak self] in
         for await sample in samples {
           guard let self, !Task.isCancelled else { return }
-          guard sample.source == .glasses,
-                let accel = sample.accelerometer,
-                let field = sample.magnetometer else { continue }
-          if let bearing = Self.bearing(
-            accel: (Double(accel.x), Double(accel.y), Double(accel.z)),
-            field: (Double(field.x), Double(field.y), Double(field.z))
-          ) {
-            self.glassesHeadingDeg = bearing
+          guard sample.source == .glasses else { continue }
+          self.motionStatus = "streaming"
+          if let reading = self.headingFusion.consume(sample, seedCourse: self.snapshotProvider?().courseDeg) {
+            self.glassesHeadingDeg = reading.degrees
+            self.headingReference = reading.reference
             self.headingLastSeen = Date()
           }
         }
       }
       attached.start()
     } catch {
-      motion = nil
+      motionStatus = "error:" + String(describing:error); motion = nil
     }
+  }
+
+  /// Single ground-only action; native button and Inputs select may
+  /// report the same gesture, so debounce and check actual flight state.
+  private func requestStartFlight() {
+    guard let snapshot=snapshotProvider?(), !snapshot.isFlying, snapshot.summary==nil,
+          let start=onStartFlight, Date().timeIntervalSince(lastStartRequest)>1 else { return }
+    lastStartRequest=Date();start();lastRenderedScreenKey=""
   }
 
   private func detachInputsAndMotion() {
@@ -601,6 +631,9 @@ final class GlassesModel {
     inputsTask = nil
     motionTask?.cancel()
     motionTask = nil
+    if let token = motionStateToken { Task { await token.cancel() } }; motionStateToken=nil
+    if let token = motionErrorToken { Task { await token.cancel() } }; motionErrorToken=nil
+    headingFusion=LensHeadingFusion(); headingReference=nil; motionStatus="unavailable"
     if inputs != nil {
       try? session?.removeInputs()
       inputs = nil
@@ -686,7 +719,7 @@ final class GlassesModel {
     let common = [language.rawValue, String(batteryLevel ?? -1), String(displayConnected), String(s.isFlying), String(s.barometerAvailable), q(s.gpsAccuracy), q(s.flightElapsed), q(s.climbRate,10), q(s.altitude), q(s.heightAboveTakeoff), q(s.groundSpeedKmh), q(s.glideRatio,10), q(s.gpsAltitude), q(s.gForce,10)]
     let extra: [String]
     if lensScreen == 2 {
-      extra = [q(s.coordinate?.latitude,15000),q(s.coordinate?.longitude,15000),q(effectiveHeadingDeg(s),1.0/3),String(freshGlassesHeading != nil),q(s.courseDeg),String(hudMap.revision),String(s.track.count),q(s.track.last?.latitude,15000),q(s.track.last?.longitude,15000)]
+      extra = [q(s.coordinate?.latitude,15000),q(s.coordinate?.longitude,15000),q(effectiveHeadingDeg(s)),lensHeadingReference,motionStatus,String(freshGlassesHeading != nil),q(s.courseDeg),String(hudMap.revision),String(s.track.count),q(s.track.last?.latitude,15000),q(s.track.last?.longitude,15000)]
     } else if lensScreen == 1 {
       extra = [q(s.windSpeedKmh),q(s.windFromDeg),q(s.distanceKm,10),q(s.maxClimb,10),q(s.maxSink,10),q(s.courseDeg),String(Int(Date().timeIntervalSince1970/60))]
     } else {
@@ -701,6 +734,18 @@ final class GlassesModel {
     return h
   }
   private func effectiveHeadingDeg(_ s: GlassesSnapshot) -> Double? { freshGlassesHeading ?? s.courseDeg }
+  private func headingSourceText(_ s:GlassesSnapshot)->String {
+    if freshGlassesHeading != nil {
+      switch headingReference {
+      case .magnetic: return tx("眼镜·罗盘","GLASSES MAG")
+      case .gyroReferenced: return tx("眼镜·陀螺仪","GLASSES IMU")
+      case .gyroRelative: return tx("眼镜·相对转向","GYRO RELATIVE")
+      case nil: break
+      }
+    }
+    if motionStatus=="waiting" || motionStatus=="streaming" {return s.courseDeg==nil ? tx("正北·IMU无朝向","NORTH / IMU WAIT") : tx("GPS·IMU等待","GPS / IMU WAIT")}
+    return s.courseDeg==nil ? tx("正北·IMU不可用","NORTH / NO IMU") : tx("GPS·IMU不可用","GPS / NO IMU")
+  }
   private func render(_ s: GlassesSnapshot) async -> Bool {
     guard let display else { return false }
     do {
@@ -710,13 +755,22 @@ final class GlassesModel {
         switch lensScreen {
         case 2:
           let tile=hudMap.tile(for:s.coordinate)
-          image=LensHUDRenderer.map(s,lang:language,heading:effectiveHeadingDeg(s),headingFromGlasses:freshGlassesHeading != nil,tile:tile,stale:tile.map{Date().timeIntervalSince($0.fetchedAt)>86400*7} ?? false,battery:batteryLevel,linked:displayConnected)
+          image=LensHUDRenderer.map(s,lang:language,heading:effectiveHeadingDeg(s),headingFromGlasses:freshGlassesHeading != nil,tile:tile,stale:tile.map{Date().timeIntervalSince($0.fetchedAt)>86400*7} ?? false,battery:batteryLevel,linked:displayConnected,sourceText:headingSourceText(s),relativeHeading:freshGlassesHeading != nil && headingReference == .gyroRelative)
         case 1: image=LensHUDRenderer.data(s,lang:language,battery:batteryLevel,linked:displayConnected)
-        default: image=LensHUDRenderer.instruments(s,lang:language,battery:batteryLevel,linked:displayConnected,altitudeCurve:lensShowsAltitudeCurve)
+        default: image=LensHUDRenderer.instruments(s,lang:language,battery:batteryLevel,linked:displayConnected,altitudeCurve:lensShowsAltitudeCurve,compactForStart:!s.isFlying)
         }
         // DAT native Image is the RGB path. No native text/buttons are
         // inserted into the three HUD screens, preserving the V4 canvas.
-        try await display.send(FlexBox(direction:.column,spacing:0,alignment:.center) { Image(image:image) })
+        if lensScreen == 0 && !s.isFlying {
+          try await display.send(FlexBox(direction:.column,spacing:4,alignment:.center) {
+            Image(image:image)
+            Button(label:tx("开始飞行","Start flight"),style:.primary,onClick:{ [weak self] in
+              Task { @MainActor in self?.requestStartFlight() }
+            }).actionRole(.primary)
+          })
+        } else {
+          try await display.send(FlexBox(direction:.column,spacing:0,alignment:.center) { Image(image:image) })
+        }
       }
       return true
     } catch {

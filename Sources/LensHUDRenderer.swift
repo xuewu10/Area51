@@ -114,8 +114,8 @@ enum LensHUDRenderer {
     guard let degrees,degrees.isFinite else {return};let a=degrees*Double.pi/180
     line(c,CGPoint(x:x,y:y),CGPoint(x:x+radius*0.72*CGFloat(sin(a)),y:y-radius*0.72*CGFloat(cos(a))),green,3)
   }
-  static func instruments(_ s: GlassesSnapshot, lang: AppLanguage, battery: Int?, linked: Bool, altitudeCurve: Bool) -> UIImage {
-    render { c in
+  static func instruments(_ s: GlassesSnapshot, lang: AppLanguage, battery: Int?, linked: Bool, altitudeCurve: Bool, compactForStart: Bool = false) -> UIImage {
+    let full = render { c in
       text(c,tx(lang,"时长 ","TIME ")+clock(s.flightElapsed),27,51,23,color:white,maxWidth:205)
       text(c,s.gpsAccuracy.map{"GPS ±"+number($0)+"m"} ?? "GPS —",290,51,23,color:white,align:.center,maxWidth:175)
       status(c,battery:battery,linked:linked,x:442,y:27,scale:0.88)
@@ -139,7 +139,14 @@ enum LensHUDRenderer {
       line(c,CGPoint(x:27,y:442),CGPoint(x:573,y:442),rgb(0x34404A),2)
       let bottom:[(String,String,UIColor)]=[(tx(lang,"地速","GROUND SPEED"),number(s.coordinate != nil ? s.groundSpeedKmh:nil)+" km/h",yellow),(tx(lang,"滑翔比","GLIDE RATIO"),number(s.glideRatio,"%.1f"),pink),(tx(lang,"G 力","G FORCE"),number(s.gForce,"%.1f"),orange)]
       for (i,v) in bottom.enumerated(){let x=CGFloat(118+i*182);text(c,v.0,x,479,23,color:white,align:.center,maxWidth:170);text(c,v.1,x,529,42,color:v.2,bold:true,align:.center,maxWidth:172)}
-      dots(c,0)
+      if !compactForStart { dots(c,0) }
+    }
+    guard compactForStart else { return full }
+    // Ground-only shorter canvas leaves space for the genuine DAT button.
+    let f=UIGraphicsImageRendererFormat();f.scale=1;f.opaque=true
+    return UIGraphicsImageRenderer(size:CGSize(width:600,height:505),format:f).image { ctx in
+      UIColor.black.setFill();ctx.fill(CGRect(x:0,y:0,width:600,height:505))
+      full.draw(in:CGRect(x:0,y:0,width:600,height:505*600/540))
     }
   }
   private static func chart(_ c: CGContext, history: [Double], altitude: Bool) {
@@ -176,16 +183,16 @@ enum LensHUDRenderer {
       dots(c,1)
     }
   }
-  static func map(_ s: GlassesSnapshot, lang: AppLanguage, heading: Double?, headingFromGlasses: Bool, tile: LensVectorTile?, stale: Bool = false, battery: Int? = nil, linked: Bool = true) -> UIImage {
+  static func map(_ s: GlassesSnapshot, lang: AppLanguage, heading: Double?, headingFromGlasses: Bool, tile: LensVectorTile?, stale: Bool = false, battery: Int? = nil, linked: Bool = true, sourceText: String? = nil, relativeHeading: Bool = false) -> UIImage {
     render { c in
       let frame=CGRect(x:27,y:27,width:546,height:516);let clip=UIBezierPath(roundedRect:frame,cornerRadius:25)
       c.saveGState();clip.addClip();rgb(0x091D27).setFill();c.fill(frame);let center=CGPoint(x:300,y:285)
       let bearing = heading?.isFinite == true ? heading! : 0
-      let angle = bearing * .pi / 180; let scale = 546.0 / 2200.0
+      let scale = 546.0 / 2200.0
       func project(_ p: CLLocationCoordinate2D, relativeTo origin: CLLocationCoordinate2D) -> CGPoint {
         var dlon = p.longitude-origin.longitude; if dlon > 180 { dlon -= 360 }; if dlon < -180 { dlon += 360 }
         let e = dlon*111320*cos(origin.latitude * .pi / 180); let n = (p.latitude-origin.latitude)*111320
-        return CGPoint(x:300+(e*cos(angle)-n*sin(angle))*scale,y:285-(n*cos(angle)+e*sin(angle))*scale)
+        return CGPoint(x:300+e*scale,y:285-n*scale)
       }
       if let origin = s.coordinate, CLLocationCoordinate2DIsValid(origin) {
         if let tile {
@@ -214,10 +221,10 @@ enum LensHUDRenderer {
           let p=UIBezierPath(); p.move(to:first); for pt in track.dropFirst(){p.addLine(to:pt)}; p.lineWidth=8; UIColor.black.withAlphaComponent(0.5).setStroke(); p.stroke(); c.saveGState(); c.setShadow(offset:.zero,blur:5,color:gold.cgColor); gold.setStroke(); p.lineWidth=5; p.lineCapStyle = .round; p.stroke(); c.restoreGState()
         }
         if let takeoff=s.takeoffCoordinate, CLLocationCoordinate2DIsValid(takeoff) { let p=project(takeoff,relativeTo:origin); green.setFill(); UIBezierPath(ovalIn:CGRect(x:p.x-7,y:p.y-7,width:14,height:14)).fill() }
-        c.saveGState(); c.translateBy(x:center.x,y:center.y); c.rotate(by:CGFloat(((s.courseDeg?.isFinite == true ? s.courseDeg! : bearing)-bearing) * .pi / 180)); let arrow=UIBezierPath();arrow.move(to:CGPoint(x:0,y:-29));arrow.addLine(to:CGPoint(x:16,y:16));arrow.addLine(to:CGPoint(x:0,y:8));arrow.addLine(to:CGPoint(x:-16,y:16));arrow.close(); c.setShadow(offset:.zero,blur:7,color:blue.cgColor); rgb(0x67D7ED).setFill(); arrow.fill(); white.setStroke();arrow.lineWidth=2;arrow.stroke();c.restoreGState()
+        if heading != nil { c.saveGState(); c.translateBy(x:center.x,y:center.y); c.rotate(by:CGFloat(bearing * .pi / 180)); let arrow=UIBezierPath();arrow.move(to:CGPoint(x:0,y:-29));arrow.addLine(to:CGPoint(x:16,y:16));arrow.addLine(to:CGPoint(x:0,y:8));arrow.addLine(to:CGPoint(x:-16,y:16));arrow.close(); c.setShadow(offset:.zero,blur:7,color:blue.cgColor); rgb(0x67D7ED).setFill(); arrow.fill(); white.setStroke();arrow.lineWidth=2;arrow.stroke();c.restoreGState() } else { blue.setFill();UIBezierPath(ovalIn:CGRect(x:center.x-8,y:center.y-8,width:16,height:16)).fill() }
       }
       if s.coordinate == nil || tile == nil {text(c,tx(lang,s.coordinate == nil ? "GPS 无信号":"矢量底图未缓存",s.coordinate == nil ? "NO GPS":"MAP NOT CACHED"),300,238,23,color:yellow,bold:true,align:.center,maxWidth:400)}
-      for (name,deg) in [("N",0.0),("E",90.0),("S",180.0),("W",270.0)] {let a=(deg-bearing)*Double.pi/180;text(c,name,300+218*CGFloat(sin(a)),285-205*CGFloat(cos(a))+8,31,color:name=="N" ? red:white,bold:true,align:.center,maxWidth:40)}
+      for (name,x,y) in [("N",CGFloat(300),CGFloat(129)),("E",529,295),("S",300,438),("W",71,295)] {text(c,name,x,y,28,color:name=="N" ? red:white,bold:true,align:.center,maxWidth:40)}
       rect(CGRect(x:347,y:330,width:60,height:36),rgb(0x101C25,0.86),rgb(0xB8D1D1),18,1);text(c,"0.5",377,356,20,bold:true,align:.center)
       rect(CGRect(x:490,y:152,width:72,height:36),rgb(0x101C25,0.86),rgb(0xB8D1D1),18,1);text(c,"1 km",526,178,20,bold:true,align:.center)
       rect(CGRect(x:43,y:43,width:514,height:79),rgb(0x080E0C,0.86),rgb(0x64767C),18,1.5)
@@ -225,10 +232,10 @@ enum LensHUDRenderer {
       for (i,v) in bars.enumerated(){let x=CGFloat(129+i*171);text(c,v.0,x,85,33,color:v.2,bold:true,align:.center,maxWidth:163);text(c,v.1,x,110,17,color:white,align:.center,maxWidth:163)}
       rect(CGRect(x:43,y:132,width:382,height:63),rgb(0x080E0C,0.87),rgb(0x64767C),18,1.5)
       let normalized=(bearing.truncatingRemainder(dividingBy:360)+360).truncatingRemainder(dividingBy:360)
-      text(c,"▼",58,176,25,color:yellow,bold:true);text(c,heading == nil ? "—" : String(format:"%03d°",Int(normalized.rounded())%360),94,177,31,bold:true,maxWidth:74)
-      text(c,compass(heading),174,175,27,color:yellow,bold:true,maxWidth:50);compassDial(c,244,163,-bearing,21)
-      text(c,headingFromGlasses ? tx(lang,"眼镜 · 磁北","IMU MAG") : heading == nil ? tx(lang,"正北向上","NORTH UP") : tx(lang,"GPS 航向","GPS CRS"),279,171,20,color:white,bold:true,maxWidth:135)
-      rect(CGRect(x:43,y:405,width:177,height:41),rgb(0x080E0C,0.84),nil,13);text(c,tx(lang,"OSM 矢量地图","OSM VECTOR MAP"),59,435,23,color:white,bold:true,maxWidth:145)
+      text(c,"▼",58,176,25,color:yellow,bold:true);text(c,heading == nil ? "—" : (relativeHeading ? "~" : "") + String(format:"%03d°",Int(normalized.rounded())%360),94,177,31,bold:true,maxWidth:74)
+      text(c,compass(heading),174,175,27,color:yellow,bold:true,maxWidth:50);compassDial(c,244,163,0,21)
+      text(c,sourceText ?? (headingFromGlasses ? tx(lang,"眼镜 · 磁北","IMU MAG") : heading == nil ? tx(lang,"正北向上","NORTH UP") : tx(lang,"GPS 航向","GPS CRS")),279,171,20,color:white,bold:true,maxWidth:135)
+      rect(CGRect(x:43,y:405,width:177,height:41),rgb(0x080E0C,0.84),nil,13);text(c,tx(lang,"OSM · 北向上","OSM · NORTH UP"),59,435,23,color:white,bold:true,maxWidth:145)
       rect(CGRect(x:43,y:447,width:514,height:80),rgb(0x080E0C,0.87),rgb(0x64767C),18,1.5)
       status(c,battery:battery,linked:linked,x:57,y:470,scale:0.92)
       text(c,number(s.coordinate != nil ? s.groundSpeedKmh:nil)+" km/h",314,487,31,color:yellow,bold:true,align:.center,maxWidth:160);text(c,tx(lang,"地速","GROUND SPEED"),314,514,17,color:white,align:.center,maxWidth:160)
