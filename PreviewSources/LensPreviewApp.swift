@@ -275,6 +275,10 @@ struct LensPreviewScreen: View {
       //    render already shows the demo values.
       PreviewLog.note("creating glasses model", in: documents)
       let model = GlassesModel()
+      guard model.displayRateHz == 10 else {
+        throw PreviewError.timedOut("Expected 10 Hz lens target")
+      }
+      PreviewLog.note("lens target=\(model.displayRateHz) Hz; glasses motion target=30 Hz", in:documents)
       let flight = PreviewFlightState()
       model.snapshotProvider = {
         var value=DemoFlight.snapshot
@@ -286,7 +290,9 @@ struct LensPreviewScreen: View {
         PreviewLog.note("start flight action received from simulated device", in: documents)
       }
       // Official Mock motion feed, not injected directly into the renderer.
-      device.services.motion.setMotionFeed(makeMockMotionFeed(heading:45,turn:false))
+      // Set the complete feed once BEFORE Motion starts. Replacing a running feed
+      // did not change the actual Mock output in Build 21.
+      device.services.motion.setMotionFeed(makeMockMotionFeed(heading:45))
       if let demoTile { model.seedHUDMapForPreview(demoTile) }
       model.languageProvider = { .zh }
       self.glasses = model
@@ -339,14 +345,42 @@ struct LensPreviewScreen: View {
       }
       PreviewLog.note("start button callback verified=\(flight.buttonVerified)",in:documents)
       glasses.showInstruments()
+      var written: [String] = ["lens-screen-0-start"]
+      // Capture the north-up map early, before the preloaded timed turn.
+      glasses.showMap()
+      try await Task.sleep(for:.seconds(4))
+      if capture(file:"lens-screen-2-map",documents:documents) {
+        written.append("lens-screen-2-map")
+        PreviewLog.note("captured lens-screen-2-map",in:documents)
+      }
+      let before=glasses.glassesHeadingDeg
+      PreviewLog.note("mock motion streaming=\(device.services.motion.isStreaming), source=\(glasses.lensHeadingReference), before=\(String(describing:before))",in:documents)
+      guard let before, abs(before-45)<5 else {
+        throw PreviewError.timedOut("Expected stable pre-turn heading near 45 degrees")
+      }
+      // The single preloaded feed has a stationary interval then a 30 degree
+      // clockwise turn. Wait for the observed heading, not a replacement feed.
+      var delta=0.0
+      for _ in 0..<180 {
+        if let heading=glasses.glassesHeadingDeg {
+          delta=(heading-before+540).truncatingRemainder(dividingBy:360)-180
+          if (26...45).contains(delta) { break }
+        }
+        try await Task.sleep(for:.milliseconds(250))
+      }
+      try await Task.sleep(for:.seconds(1))
+      if let heading=glasses.glassesHeadingDeg {
+        delta=(heading-before+540).truncatingRemainder(dividingBy:360)-180
+      }
+      PreviewLog.note("mock gyro after=\(String(describing:glasses.glassesHeadingDeg)), delta=\(delta), status=\(glasses.lensMotionStatus), source=\(glasses.lensHeadingReference)",in:documents)
+      if (18...45).contains(delta),capture(file:"lens-screen-2-map-turned",documents:documents) {
+        written.append("lens-screen-2-map-turned")
+        PreviewLog.note("mock gyro verified clockwise turn \(delta) deg; unchanged GPS",in:documents)
+      }
       let shots: [(file: String, label: String, settle: Double, show: () -> Void)] = [
         ("lens-screen-0-instruments", "仪表", 5.0, { glasses.showInstruments() }),
         ("lens-screen-1-data", "数据", 3.0, { glasses.showData() }),
-        // The map screen builds an MKMapSnapshotter image; give it
-        // longer to arrive (and to be drawn into the lens image).
-        ("lens-screen-2-map", "地图", 7.0, { glasses.showMap() }),
       ]
-      var written: [String] = ["lens-screen-0-start"]
       for shot in shots {
         shot.show()
         status = "截图：\(shot.label)"
@@ -356,21 +390,6 @@ struct LensPreviewScreen: View {
           PreviewLog.note("captured \(shot.file)", in: documents)
         } else {
           PreviewLog.note("capture failed \(shot.file)", in: documents)
-        }
-      }
-      // The actual mock Motion capability must account for a rotated arrow
-      // while the map stays north-up and GPS position stays the same.
-      let before=glasses.glassesHeadingDeg
-      PreviewLog.note("mock motion streaming=\(device.services.motion.isStreaming), source=\(glasses.lensHeadingReference), before=\(String(describing:before))",in:documents)
-      device.services.motion.setMotionFeed(makeMockMotionFeed(heading:45,turn:true))
-      try await Task.sleep(for: .seconds(3))
-      let after=glasses.glassesHeadingDeg
-      PreviewLog.note("mock gyro after=\(String(describing:after)), status=\(glasses.lensMotionStatus), source=\(glasses.lensHeadingReference)",in:documents)
-      if let before,let after {
-        let delta=(after-before+540).truncatingRemainder(dividingBy:360)-180
-        if (18...45).contains(delta),capture(file:"lens-screen-2-map-turned",documents:documents) {
-          written.append("lens-screen-2-map-turned")
-          PreviewLog.note("mock gyro verified clockwise turn \(delta) deg; unchanged GPS",in:documents)
         }
       }
       // Bonus: screen 1's switchable curve in altitude-history mode.
@@ -420,17 +439,18 @@ struct LensPreviewScreen: View {
 
   /// 30 Hz sensor replay from the SDK MockMotionKit. +X is vertical on
   /// upright glasses, clockwise yaw is negative rotation about +X.
-  private func makeMockMotionFeed(heading:Double,turn:Bool)->[MWDATMockDevice.MotionSample] {
+  private func makeMockMotionFeed(heading:Double)->[MWDATMockDevice.MotionSample] {
     let base=Int64(DispatchTime.now().uptimeNanoseconds)
     let angle=heading*Double.pi/180
     let field=MWDATMockDevice.Vector3(x:0,y:Float(-42*sin(angle)),z:Float(42*cos(angle)))
     let gravity=MWDATMockDevice.Vector3(x:9.81,y:0,z:0)
-    let count=turn ? 240 : 1800
-    return (0..<count).map { i in
-      MWDATMockDevice.MotionSample(timestampNs:base+Int64(i)*33_333_333,
+    let turnStart=30*30, turnEnd=turnStart+30
+    return (0..<2700).map { i in
+      let rate:Float = (turnStart..<turnEnd).contains(i) ? Float(-Double.pi/6):0
+      return MWDATMockDevice.MotionSample(timestampNs:base+Int64(i)*33_333_333,
         accelerometer:gravity,
-        gyroscope:MWDATMockDevice.Vector3(x:turn && i<30 ? Float(-Double.pi/6):0,y:0,z:0),
-        magnetometer:turn ? nil:field,source:.glasses)
+        gyroscope:MWDATMockDevice.Vector3(x:rate,y:0,z:0),
+        magnetometer:i<turnStart ? field:nil,source:.glasses)
     }
   }
 
