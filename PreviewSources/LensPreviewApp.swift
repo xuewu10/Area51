@@ -396,6 +396,11 @@ struct LensPreviewScreen: View {
         throw PreviewError.timedOut("Missing or blank official lens frames: " + required.filter{ !written.contains($0) }.joined(separator:", "))
       }
 
+      // Exercise normal manual disconnect in the same real Mock session.
+      glasses.disconnect()
+      try await Task.sleep(for:.seconds(2))
+      guard !glasses.displayConnected,glasses.errorMessage==nil else {throw PreviewError.timedOut("Manual disconnect did not complete cleanly: " + (glasses.errorMessage ?? "still connected"))}
+      PreviewLog.note("manual disconnect verified: disconnected, no error",in:documents)
       let marker = "done \(Date())\n" + written.joined(separator: "\n") + "\n"
       try marker.write(
         to: documents.appendingPathComponent("preview-done.txt"),

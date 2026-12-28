@@ -379,6 +379,7 @@ final class GlassesModel {
   func connect() {
     manualDisconnect = false
     guard session == nil else { return }
+    errorMessage = nil
     do {
       let newSession = try createSessionWithFallback()
       session = newSession
@@ -386,11 +387,12 @@ final class GlassesModel {
       let stateStream = newSession.stateStream()
       sessionStateTask = Task { [weak self] in
         for await state in stateStream {
-          guard let self, !Task.isCancelled else { return }
+          guard let self, !Task.isCancelled, !self.manualDisconnect, self.session === newSession else { return }
           switch state {
           case .started:
             self.requiresDATAppUpdate = false
             await self.setupDisplay(on: newSession)
+            guard !Task.isCancelled, !self.manualDisconnect, self.session === newSession else { return }
             self.attachInputs(on: newSession)
             self.attachMotion(on: newSession)
           case .stopping, .stopped:
@@ -405,7 +407,7 @@ final class GlassesModel {
       let errorStream = newSession.errorStream()
       sessionErrorTask = Task { [weak self] in
         for await error in errorStream {
-          guard let self, !Task.isCancelled else { return }
+          guard let self, !Task.isCancelled, !self.manualDisconnect, self.session === newSession else { return }
           if error == .datAppOnTheGlassesUpdateRequired {
             self.requiresDATAppUpdate = true
           }
@@ -415,7 +417,7 @@ final class GlassesModel {
 
       readinessTimeoutTask = Task { [weak self] in
         try? await Task.sleep(for: .seconds(15))
-        guard let self, !Task.isCancelled, !self.displayConnected else { return }
+        guard let self, !Task.isCancelled, !self.manualDisconnect, self.session === newSession, !self.displayConnected else { return }
         self.errorMessage = "Timed out waiting for the display to become ready."
         self.teardownSession()
       }
@@ -449,6 +451,7 @@ final class GlassesModel {
   }
 
   private func setupDisplay(on session: DeviceSession) async {
+    guard !manualDisconnect, self.session === session else { return }
     do {
       let capability = try session.addDisplay()
       display = capability
@@ -458,7 +461,7 @@ final class GlassesModel {
       }
       displayStateTask = Task { [weak self] in
         for await state in stream {
-          guard let self, !Task.isCancelled else { return }
+          guard let self, !Task.isCancelled, !self.manualDisconnect, self.display === capability else { return }
           switch state {
           case .started:
             self.displayConnected = true
@@ -476,33 +479,34 @@ final class GlassesModel {
       }
       capability.start()
     } catch {
-      errorMessage = "Failed to start display: \(error.localizedDescription)"
+      if !manualDisconnect, self.session === session { errorMessage = "Failed to start display: \(error.localizedDescription)" }
     }
   }
 
   private func teardownSession() {
+    // Stop producers and observers first, then Display, then its parent
+    // session. An in-flight send may fail as Bluetooth closes; its old
+    // callback must not surface an error or reconnect after manual stop.
+    renderTask?.cancel();renderTask=nil
+    displayStateTask?.cancel();displayStateTask=nil
+    sessionStateTask?.cancel();sessionStateTask=nil
+    sessionErrorTask?.cancel();sessionErrorTask=nil
+    readinessTimeoutTask?.cancel();readinessTimeoutTask=nil
+    if let stateToken { Task { await stateToken.cancel() } };stateToken=nil
+    displayConnected=false
+    let oldDisplay=display
+    let oldSession=session
+    display=nil
     detachInputsAndMotion()
-    renderTask?.cancel()
-    renderTask = nil
-    displayStateTask?.cancel()
-    if let stateToken {
-      Task { await stateToken.cancel() }
-    }
-    stateToken = nil
-    sessionStateTask?.cancel()
-    sessionErrorTask?.cancel()
-    readinessTimeoutTask?.cancel()
-    displayConnected = false
-    display = nil
-    if let session {
-      session.stop()
-    }
-    session = nil
-    lastRenderedScreenKey = ""
+    session=nil
+    oldDisplay?.stop()
+    if let oldSession { oldSession.stop() }
+    lastRenderedScreenKey=""
+    if manualDisconnect { errorMessage=nil }
   }
 
   func disconnect() {
-    manualDisconnect = true
+    manualDisconnect=true
     teardownSession()
   }
 
@@ -587,7 +591,7 @@ final class GlassesModel {
       motion = attached; motionStatus = "waiting"
       motionStateToken = attached.statePublisher.listen { [weak self] state in
         Task { @MainActor in
-          guard let self else { return }
+          guard let self, !self.manualDisconnect, self.motion === attached else { return }
           switch state {
           case .started: if self.headingLastSeen == nil { self.motionStatus = "waiting" }
           case .starting: self.motionStatus = "waiting"
@@ -597,7 +601,10 @@ final class GlassesModel {
         }
       }
       motionErrorToken = attached.errorPublisher.listen { [weak self] error in
-        Task { @MainActor in self?.motionStatus = "error:" + String(describing:error) }
+        Task { @MainActor in
+          guard let self, !self.manualDisconnect, self.motion === attached else { return }
+          self.motionStatus = "error:" + String(describing:error)
+        }
       }
       let samples = attached.samples
       motionTask = Task { [weak self] in
@@ -774,7 +781,9 @@ final class GlassesModel {
       }
       return true
     } catch {
-      errorMessage = "Display send failed: \(error.localizedDescription)"
+      if !Task.isCancelled, !manualDisconnect, displayConnected, self.display === display {
+        errorMessage = "Display send failed: \(error.localizedDescription)"
+      }
       return false
     }
   }
